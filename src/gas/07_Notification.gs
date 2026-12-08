@@ -58,6 +58,23 @@ var STALE_PROCESSING_MS = 15 * 60 * 1000;
 /** X-Line-Retry-Key は24時間有効。余裕を見て23時間を自動再送の上限にする */
 var RETRY_KEY_SAFE_MS = 23 * 60 * 60 * 1000;
 
+var NOTIFICATION_DELIVERY_KEY_PREFIX = 'notification-delivery/v1:';
+var NOTIFICATION_RETRY_DELAYS_MS = [1, 5, 15].map(function (minutes) { return minutes * 60 * 1000; });
+var FIRST_DELIVERY_ATTEMPT_COLUMN = '初回試行日時';
+
+/** 発生元のキーを不透明な文字列として扱い、配信先ごとにキーを分ける。 */
+function notificationDeliveryKey_(eventKey, channel, recipientKey) {
+  var parts = [eventKey, channel, recipientKey];
+  if (!parts.every(function (part) { return typeof part === 'string' && part.trim().length > 0; })) {
+    throw new Error('notificationDeliveryKey_: event key, channel and recipient are required');
+  }
+  return NOTIFICATION_DELIVERY_KEY_PREFIX + JSON.stringify(parts);
+}
+
+function isCommonDelivery_(key) {
+  return typeof key === 'string' && key.indexOf(NOTIFICATION_DELIVERY_KEY_PREFIX + '[') === 0;
+}
+
 /** イベント日時・シート日時の解釈（Date / ISO / 'yyyy-MM-dd HH:mm:ss'(JST)） */
 function parseEventTime_(v) {
   if (!v) return null;
@@ -163,25 +180,36 @@ function handleReservationEvent_(req) {
  * @return {{result:string, sendId?:string, duplicate?:boolean}}
  */
 function queueAndSend_(n) {
+  // 共通キーは呼び出し側で解決する。既存の予約イベントとリマインドは従来のキーを渡す。
+  var common = n.eventKey !== undefined;
+  if (common) n = Object.assign({}, n, { idempotencyKey: notificationDeliveryKey_(n.eventKey, 'line', n.userId) });
   var claim = withLock_(function () {
     var dup = findRow_(SHEETS.SEND_LOG, '冪等キー', n.idempotencyKey);
     if (dup) return { duplicate: true, result: String(dup['結果']), sendId: String(dup['送信ID']) };
     var sendId = 'SND-' + Utilities.getUuid().replace(/-/g, '').substring(0, 12).toUpperCase();
     var initial = n.requireApproval ? SEND_RESULT.PENDING_APPROVAL : SEND_RESULT.PROCESSING;
-    var row = appendRow_(SHEETS.SEND_LOG, {
+    var entry = {
       '送信ID': sendId, 'LINEユーザーID': n.userId || '', '通知種別': n.type, '予約ID': n.reservationId || '',
       '送信日時': nowString_(), '結果': initial, 'エラー内容': '', '冪等キー': n.idempotencyKey,
       'イベントID': n.eventId || '', '再試行回数': 0
-    });
+    };
+    if (common) {
+      ensureColumns_(SHEETS.SEND_LOG, [FIRST_DELIVERY_ATTEMPT_COLUMN]);
+      if (!n.requireApproval) entry[FIRST_DELIVERY_ATTEMPT_COLUMN] = entry['送信日時'];
+      savePendingPayload_(sendId, n);
+    }
+    var row = appendRow_(SHEETS.SEND_LOG, entry);
+    if (common) SpreadsheetApp.flush();
     return { duplicate: false, sendId: sendId, row: row };
   });
   if (claim.duplicate) {
-    logInfo_('notify.duplicate_skipped', { key: n.idempotencyKey });
+    logInfo_('notify.duplicate_skipped', { sendId: claim.sendId });
     return claim;
   }
-  savePendingPayload_(claim.sendId, n);
+  if (!common) savePendingPayload_(claim.sendId, n);
   if (n.requireApproval) {
-    notifyAdmin_('【承認待ち】運航案内', '運航変更・欠航案内が承認待ちです。\n送信ID：' + claim.sendId + '\n予約ID：' + (n.reservationId || '') +
+    notifyAdmin_(common ? '【承認待ち】通知' : '【承認待ち】運航案内',
+      (common ? '通知が承認待ちです。' : '運航変更・欠航案内が承認待ちです。') + '\n送信ID：' + claim.sendId + '\n予約ID：' + (n.reservationId || '') +
       '\n\nスプレッドシート「送信ログ」で該当行を選択し、メニュー「SKY STANDARD → 選択中の通知を承認して送信」を実行してください。');
     return { result: SEND_RESULT.PENDING_APPROVAL, sendId: claim.sendId };
   }
@@ -191,19 +219,27 @@ function queueAndSend_(n) {
 /** 実送信して送信ログを更新 */
 function deliver_(sendId, row, n, retryCount) {
   var result, error = '';
-  var body = '';
+  var common = isCommonDelivery_(n.idempotencyKey);
+  var messages = common ? n.messages : null;
   if (!n.userId) {
     result = SEND_RESULT.NO_TARGET;
   } else if (!isPushAllowed_(n.userId)) {
     result = SEND_RESULT.BLOCKED;
-  } else {
-    body = getTemplate_(n.templateId, getCustomerLanguage_(n.userId));
-    if (!body) result = SEND_RESULT.TEMPLATE_OFF;
+  } else if (!messages) {
+    var body = getTemplate_(n.templateId, getCustomerLanguage_(n.userId));
+    if (body) {
+      messages = [{ type: 'text', text: renderTemplate_(body, n.vars) }];
+      var checkUrl = getBookingCheckUrl_();
+      if (checkUrl) messages = messages.concat(buildLinkMessage_('🔖 ご予約の詳細は、下記よりご確認いただけます。', '予約確認', checkUrl));
+      if (common) {
+        messages = normalizeMessages_(messages);
+        savePendingPayload_(sendId, Object.assign({}, n, { messages: messages }));
+      }
+    } else {
+      result = SEND_RESULT.TEMPLATE_OFF;
+    }
   }
   if (!result) {
-    var messages = [{ type: 'text', text: renderTemplate_(body, n.vars) }];
-    var checkUrl = getBookingCheckUrl_();
-    if (checkUrl) messages = messages.concat(buildLinkMessage_('🔖 ご予約の詳細は、下記よりご確認いただけます。', '予約確認', checkUrl));
     try {
       pushMessage_(n.userId, messages, deterministicUuid_(n.idempotencyKey));
       result = SEND_RESULT.SUCCESS;
@@ -215,6 +251,7 @@ function deliver_(sendId, row, n, retryCount) {
     }
   }
   updateRow_(SHEETS.SEND_LOG, row, { '結果': result, 'エラー内容': error.substring(0, 500), '送信日時': nowString_(), '再試行回数': retryCount });
+  if (common) SpreadsheetApp.flush();
   if (result !== SEND_RESULT.RETRY_WAIT) deletePendingPayload_(sendId);
   if (result === SEND_RESULT.FAILED) {
     notifyAdmin_('【通知失敗】' + n.type, '通知の送信に失敗しました。\n送信ID：' + sendId + '\n予約ID：' + (n.reservationId || '') + '\nエラー：' + error.substring(0, 200));
@@ -226,12 +263,19 @@ function deliver_(sendId, row, n, retryCount) {
 function savePendingPayload_(sendId, n) {
   PropertiesService.getScriptProperties().setProperty('PENDING_' + sendId, JSON.stringify({
     userId: n.userId, templateId: n.templateId, type: n.type, reservationId: n.reservationId,
-    eventId: n.eventId, idempotencyKey: n.idempotencyKey, vars: n.vars
+    eventId: n.eventId, idempotencyKey: n.idempotencyKey, vars: n.vars, messages: n.messages
   }));
 }
 function loadPendingPayload_(sendId) {
   var v = PropertiesService.getScriptProperties().getProperty('PENDING_' + sendId);
-  return v ? JSON.parse(v) : null;
+  if (!v) return null;
+  try { return JSON.parse(v); } catch (e) { return null; }
+}
+function loadDeliveryPayload_(row) {
+  var n = loadPendingPayload_(String(row['送信ID']));
+  if (n && isCommonDelivery_(row['冪等キー']) &&
+      (n.idempotencyKey !== row['冪等キー'] || n.userId !== row['LINEユーザーID'])) return null;
+  return n;
 }
 function deletePendingPayload_(sendId) {
   PropertiesService.getScriptProperties().deleteProperty('PENDING_' + sendId);
@@ -243,16 +287,45 @@ function deletePendingPayload_(sendId) {
  * 送信ログの行をロック内で「処理中」に切り替えて確保する（承認・再送の同時実行による二重送信防止）。
  * @return {Object|null} 確保できた行（確保できなければ null）
  */
-function claimForDelivery_(sendId, canClaim) {
+function claimForDelivery_(sendId, canClaim, retry) {
   return withLock_(function () {
     var row = findRow_(SHEETS.SEND_LOG, '送信ID', sendId);
     if (!row || !canClaim(row)) return null;
-    updateRow_(SHEETS.SEND_LOG, row.__row, { '結果': SEND_RESULT.PROCESSING, '送信日時': nowString_() });
+    var patch = { '送信日時': nowString_() };
+    var common = isCommonDelivery_(row['冪等キー']);
+    if (retry) {
+      row['再試行回数'] = (parseInt(row['再試行回数'], 10) || 0) + 1;
+      if (common) patch['再試行回数'] = row['再試行回数'];
+    } else if (common) {
+      patch[FIRST_DELIVERY_ATTEMPT_COLUMN] = patch['送信日時'];
+    }
+    patch['結果'] = SEND_RESULT.PROCESSING;
+    updateRow_(SHEETS.SEND_LOG, row.__row, patch);
+    if (common) SpreadsheetApp.flush();
     return row;
   });
 }
 
+/** 共通配信だけに適用する。初回試行日時は再試行で更新しない。 */
+function commonDeliveryRetryState_(row, now) {
+  var state = row['結果'];
+  if (state !== SEND_RESULT.PROCESSING && state !== SEND_RESULT.RETRY_WAIT) return 'inactive';
+  var first = parseEventTime_(row[FIRST_DELIVERY_ATTEMPT_COLUMN]);
+  var last = parseEventTime_(row['送信日時']);
+  if (!first || !last || first > last || last.getTime() > now) return 'invalid';
+  var age = now - last.getTime();
+  if (state === SEND_RESULT.PROCESSING && age < STALE_PROCESSING_MS) return 'waiting';
+  if (now - first.getTime() >= RETRY_KEY_SAFE_MS) return 'expired';
+  var retryValue = row['再試行回数'];
+  var retryCount = typeof retryValue === 'string' && retryValue.trim() ? Number(retryValue) : retryValue;
+  if (!Number.isInteger(retryCount) || retryCount < 0) return 'invalid';
+  if (retryCount >= APP.MAX_SEND_RETRY) return 'exhausted';
+  var delay = NOTIFICATION_RETRY_DELAYS_MS[Math.min(retryCount, NOTIFICATION_RETRY_DELAYS_MS.length - 1)];
+  return age >= delay ? 'ready' : 'waiting';
+}
+
 function isRetryTarget_(row) {
+  if (isCommonDelivery_(row['冪等キー'])) return commonDeliveryRetryState_(row, Date.now()) === 'ready';
   if (row['結果'] === SEND_RESULT.RETRY_WAIT) return true;
   if (row['結果'] !== SEND_RESULT.PROCESSING) return false;
   // 実行中断等で「処理中」のまま残った行（同じ X-Line-Retry-Key で再送するため二重送信にならない）。
@@ -263,10 +336,34 @@ function isRetryTarget_(row) {
   return age > STALE_PROCESSING_MS && age < RETRY_KEY_SAFE_MS;
 }
 
-/** 24時間近く「処理中」のまま残った行を「失敗」にする（重複送信を避けるため手動確認に回す） */
+function stopCommonDeliveryRetries_(candidate) {
+  var reasons = {
+    expired: '初回試行から23時間が経過したため自動再送を停止。LINEの受付結果を確認してください',
+    exhausted: '再試行上限に達したため自動再送を停止。LINEの受付結果を確認してください',
+    invalid: '試行記録を確認できないため自動再送を停止。LINEの受付結果を確認してください'
+  };
+  if (!reasons[commonDeliveryRetryState_(candidate, Date.now())]) return false;
+  return withLock_(function () {
+    var sendId = String(candidate['送信ID']);
+    var row = findRow_(SHEETS.SEND_LOG, '送信ID', sendId);
+    if (!row) return false;
+    var state = commonDeliveryRetryState_(row, Date.now());
+    if (!reasons[state]) return false;
+    updateRow_(SHEETS.SEND_LOG, row.__row, { 'エラー内容': reasons[state], '結果': SEND_RESULT.FAILED });
+    SpreadsheetApp.flush();
+    deletePendingPayload_(sendId);
+    return state === 'expired';
+  });
+}
+
+/** 期限が切れた行と回復できない共通配信を「失敗」にし、期限切れ件数を返す。 */
 function failExpiredProcessing_() {
   var n = 0;
   readRows_(SHEETS.SEND_LOG).forEach(function (row) {
+    if (isCommonDelivery_(row['冪等キー'])) {
+      if (stopCommonDeliveryRetries_(row)) n++;
+      return;
+    }
     if (row['結果'] !== SEND_RESULT.PROCESSING) return;
     var t = parseEventTime_(row['送信日時']);
     if (t && Date.now() - t.getTime() >= RETRY_KEY_SAFE_MS) {
@@ -287,15 +384,21 @@ function retryFailedSends_() {
   targets.forEach(function (t) {
     if (Date.now() - started > 4 * 60 * 1000) return; // 実行時間制限（6分）対策
     var sendId = String(t['送信ID']);
-    var row = claimForDelivery_(sendId, isRetryTarget_);
+    var row = claimForDelivery_(sendId, isRetryTarget_, true);
     if (!row) return;
-    var n = loadPendingPayload_(sendId);
+    var n = loadDeliveryPayload_(row);
     var result;
+    var common = isCommonDelivery_(row['冪等キー']);
     if (!n) {
-      updateRow_(SHEETS.SEND_LOG, row.__row, { '結果': SEND_RESULT.FAILED, 'エラー内容': '再送データなし' });
+      updateRow_(SHEETS.SEND_LOG, row.__row, { '結果': SEND_RESULT.FAILED,
+        'エラー内容': common ? '再送データなし、または台帳と不一致' : '再送データなし' });
+      if (common) {
+        SpreadsheetApp.flush();
+        deletePendingPayload_(sendId);
+      }
       result = SEND_RESULT.FAILED;
     } else {
-      result = deliver_(sendId, row.__row, n, (parseInt(row['再試行回数'], 10) || 0) + 1).result;
+      result = deliver_(sendId, row.__row, n, row['再試行回数']).result;
     }
     summary.processed++;
     summary.results[result] = (summary.results[result] || 0) + 1;
@@ -315,11 +418,12 @@ function approvePendingNotification_(sendId, approver) {
   var current = findRow_(SHEETS.SEND_LOG, '送信ID', sendId);
   if (!current) throw new Error('送信IDが見つかりません: ' + sendId);
   if (current['結果'] !== SEND_RESULT.PENDING_APPROVAL) throw new Error('承認待ちではありません（現在: ' + current['結果'] + '）');
-  if (!loadPendingPayload_(sendId)) throw new Error('送信データが見つかりません: ' + sendId);
+  var n = loadDeliveryPayload_(current);
+  if (!n) throw new Error('送信データが見つかりません: ' + sendId);
   var row = claimForDelivery_(sendId, function (r) { return r['結果'] === SEND_RESULT.PENDING_APPROVAL; });
   if (!row) throw new Error('承認待ちではありません（現在: ' + current['結果'] + '）');
   logInfo_('notify.approved', { sendId: sendId, approver: approver ? 'set' : 'unknown' });
-  return deliver_(sendId, row.__row, loadPendingPayload_(sendId), 0);
+  return deliver_(sendId, row.__row, n, 0);
 }
 
 /** 承認却下 */
