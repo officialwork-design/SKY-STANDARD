@@ -250,7 +250,29 @@ function deliver_(sendId, row, n, retryCount) {
       logError_('notify.push_failed', e, { sendId: sendId, type: n.type });
     }
   }
-  updateRow_(SHEETS.SEND_LOG, row, { '結果': result, 'エラー内容': error.substring(0, 500), '送信日時': nowString_(), '再試行回数': retryCount });
+  // 共通配信（eventKey経由）は claimForDelivery_ がシートの再試行回数を確保時点で確定させるため、
+  // 同じ送信IDを別の実行（遅延した旧試行とタイムトリガーの再送等）が並行処理していないかを、
+  // 確保時点の再試行回数・「処理中」のままであることでロック内照合してから書き込む。
+  // 一致しなければ、より新しい試行が既に結果を確定させているため、この結果で上書きしない。
+  // 共通配信でない従来経路は再試行回数をシートへ確保時点で保存しないため、この照合対象外とする。
+  if (common) {
+    var applied = withLock_(function () {
+      var current = findRow_(SHEETS.SEND_LOG, '送信ID', sendId);
+      if (!current || current['結果'] !== SEND_RESULT.PROCESSING ||
+          (parseInt(current['再試行回数'], 10) || 0) !== (parseInt(retryCount, 10) || 0)) {
+        return null;
+      }
+      updateRow_(SHEETS.SEND_LOG, row, { '結果': result, 'エラー内容': error.substring(0, 500), '送信日時': nowString_(), '再試行回数': retryCount });
+      return current;
+    });
+    if (!applied) {
+      logInfo_('notify.delivery_superseded', { sendId: sendId, type: n.type });
+      var superseded = findRow_(SHEETS.SEND_LOG, '送信ID', sendId);
+      return { result: superseded ? String(superseded['結果']) : result, sendId: sendId, superseded: true };
+    }
+  } else {
+    updateRow_(SHEETS.SEND_LOG, row, { '結果': result, 'エラー内容': error.substring(0, 500), '送信日時': nowString_(), '再試行回数': retryCount });
+  }
   if (common) SpreadsheetApp.flush();
   if (result !== SEND_RESULT.RETRY_WAIT) deletePendingPayload_(sendId);
   if (result === SEND_RESULT.FAILED) {
@@ -466,9 +488,8 @@ function sendFlightReminders_() {
 /* ---------- 共通通知イベントキー（GAS/BACK 二重通知防止・設計検証用） ---------- */
 
 /**
- * GAS 側で完結する共通イベントキーの試作。BACK 側の NotificationEvent.eventKey と
- * 突き合わせる本番の採番・永続化位置は未合意のため、ここでは固定順の文字列化と
- * 検証のみを提供する（docs/notification-dedup-contract.md 参照）。
+ * Phase 7.1 の GAS 単独試作。V2 予約イベントは BACK が採番した
+ * NotificationEvent.eventKey を受け取り、この関数で再採番しない。
  * 名前空間 'notification-event/v1' は GAS の既存冪等キー（予約ID:種別:ID）とは
  * 別物であることを明示するためのもの。
  */
@@ -486,4 +507,150 @@ function isValidCommonNotificationEventKey_(key) {
   try { parsed = JSON.parse(key); } catch (e) { return false; }
   return Array.isArray(parsed) && parsed.length === 5 && parsed[0] === COMMON_NOTIFICATION_EVENT_NAMESPACE &&
     parsed.slice(1).every(function (v) { return typeof v === 'string' && v.length > 0; });
+}
+
+/* ---------- Phase 7.3 の隔離テスト用 V2 通知 ---------- */
+
+/**
+ * BACK のコミット済みアウトボックスと配信台帳を、同一テストプロセス内で模擬する。
+ * 宛先解決・本文生成・通信はテストから注入する。既存 Webhook、送信ログ、トリガーとは接続しない。
+ */
+function createV2NotificationMock_(options) {
+  function text(value) { return typeof value === 'string'; }
+  function yen(value) { return text(value) && /^\d+$/.test(value); }
+  var snapshotFields = {
+    RESERVATION_CHANGED: {
+      plan: text, flightAt: text,
+      passengers: function (value) { return Number.isInteger(value) && value >= 0; },
+      total: yen
+    },
+    ADDITIONAL_PAYMENT_COMPLETED: { total: yen }, // 独立通知の検証専用。BACK の種別には未登録。
+    RESERVATION_CANCELLED: {},
+    REFUND_COMPLETED: { refund: yen, refundType: text, cancelled: function (value) { return typeof value === 'boolean'; } }
+  };
+  var events = new Set();
+  var deliveries = new Map();
+  var retryDelays = NOTIFICATION_RETRY_DELAYS_MS.concat([60 * 60 * 1000, 4 * 60 * 60 * 1000]);
+
+  function enqueueCommitted(event, recipients) {
+    if (!event || event.payloadVersion !== 1 || !Object.prototype.hasOwnProperty.call(snapshotFields, event.type) ||
+        typeof event.eventKey !== 'string' || !event.eventKey.trim() ||
+        typeof event.reservationId !== 'string' || !/^c[a-z0-9]{24}$/.test(event.reservationId) ||
+        typeof event.occurredAt !== 'string' || !/T.*(?:Z|[+-]\d{2}:\d{2})$/.test(event.occurredAt) ||
+        !parseEventTime_(event.occurredAt)) return 'INVALID_EVENT';
+    if (events.has(event.eventKey)) return 'DUPLICATE';
+
+    var raw = event.safeSnapshot;
+    if (!raw || typeof raw.number !== 'string' || !raw.number.trim()) return 'HELD';
+    var snapshot = { number: raw.number };
+    var fields = snapshotFields[event.type];
+    var validSnapshot = Object.keys(fields).every(function (field) {
+      var value = raw[field];
+      if (value === undefined) return true;
+      if (value !== null && !fields[field](value)) return false;
+      snapshot[field] = value;
+      return true;
+    });
+    if (!validSnapshot) return 'INVALID_EVENT';
+    var deliveriesToAdd = new Map();
+    recipients.forEach(function (recipient) {
+      var audience = recipient.audience;
+      var recipientKey = recipient.recipientKey;
+      if ((audience !== 'CUSTOMER' && audience !== 'OPERATIONS') ||
+          typeof recipientKey !== 'string' || !recipientKey.trim()) throw new Error('Invalid mock recipient');
+      var key = JSON.stringify([event.eventKey, 'LINE', audience, recipientKey]);
+      if (deliveriesToAdd.has(key)) return;
+      deliveriesToAdd.set(key, {
+        key: key, eventKey: event.eventKey, reservationId: event.reservationId, occurredAt: event.occurredAt, type: event.type,
+        audience: audience, recipientKey: recipientKey, snapshot: snapshot, retryKey: Utilities.getUuid(),
+        status: 'PENDING', firstAttemptAt: null, nextAttemptAt: null, attempts: [], request: null
+      });
+    });
+    deliveriesToAdd.forEach(function (row, key) { deliveries.set(key, row); });
+    events.add(event.eventKey);
+    return 'QUEUED';
+  }
+
+  function attemptDelivery(row) {
+    var now = options.now();
+    if (row.firstAttemptAt !== null && now - row.firstAttemptAt >= RETRY_KEY_SAFE_MS) {
+      row.status = 'UNKNOWN';
+      row.nextAttemptAt = null;
+      return false;
+    }
+    // 再入時に同じ配信行が処理されないよう、テスト用の依存関数を呼ぶ前に確保する。
+    row.status = 'SENDING';
+    row.nextAttemptAt = null;
+    var attempt;
+    try {
+      var address = options.resolveAddress(row.reservationId, row.audience, row.recipientKey, row.occurredAt);
+      if (typeof address !== 'string' || !/^mock:[a-zA-Z0-9_-]+$/.test(address) ||
+          (row.request && row.request.address !== address)) {
+        row.status = row.attempts.length ? 'UNKNOWN' : 'SKIPPED';
+        return false;
+      }
+      if (!row.request) {
+        var body = options.render(row.type, Object.assign({}, row.snapshot), row.audience);
+        if (typeof body !== 'string' || !body.trim()) throw new Error('Invalid mock body');
+        row.request = Object.freeze({ address: address, body: body, retryKey: row.retryKey });
+      }
+      now = options.now();
+      if (row.firstAttemptAt !== null && now - row.firstAttemptAt >= RETRY_KEY_SAFE_MS) {
+        row.status = 'UNKNOWN';
+        return false;
+      }
+      if (row.firstAttemptAt === null) row.firstAttemptAt = now;
+      attempt = { number: row.attempts.length + 1, startedAt: now, outcome: 'RETRY' };
+      row.attempts.push(attempt);
+      var response = options.send(row.request);
+      var code = response.status;
+      var acceptedId = response.acceptedRequestId;
+      var confirmedConflict = code === 409 && typeof acceptedId === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(acceptedId);
+      if ((code >= 200 && code < 300) || confirmedConflict) {
+        attempt.outcome = 'ACCEPTED';
+        if (confirmedConflict) attempt.acceptedRequestId = acceptedId;
+      } else if (code === 409) {
+        attempt.outcome = 'UNKNOWN';
+      } else if (code >= 400 && code < 500 && code !== 429) {
+        attempt.outcome = 'FAILED';
+      }
+      attempt.httpStatus = code;
+    } catch (e) {
+      if (!attempt) {
+        row.status = row.attempts.length ? 'UNKNOWN' : 'FAILED';
+        return false;
+      }
+      // タイムアウトや通信例外は、受付結果が確認できるまで同じリクエストを再試行する。
+    }
+    if (attempt.outcome === 'RETRY') {
+      var providerDelay = response && Number.isFinite(response.delayMs) ? response.delayMs : 0;
+      var next = options.now() + Math.max(retryDelays[attempt.number - 1] || 0, providerDelay);
+      if (attempt.number <= retryDelays.length && next < row.firstAttemptAt + RETRY_KEY_SAFE_MS) {
+        row.nextAttemptAt = next;
+        row.status = 'RETRY_WAIT';
+      } else {
+        row.status = 'UNKNOWN';
+      }
+    } else {
+      var priorUncertain = row.attempts.some(function (prior) { return prior.outcome === 'RETRY' && prior.httpStatus !== 429; });
+      row.status = priorUncertain && attempt.outcome === 'FAILED' ? 'UNKNOWN' : attempt.outcome;
+    }
+    return true;
+  }
+
+  return {
+    enqueueCommitted: enqueueCommitted,
+    runDue: function () {
+      var attempted = 0;
+      Array.from(deliveries.values()).forEach(function (row) {
+        if (row.status === 'PENDING' || (row.status === 'RETRY_WAIT' && row.nextAttemptAt <= options.now())) {
+          if (attemptDelivery(row)) attempted++;
+        }
+      });
+      return attempted;
+    },
+    ledger: function () {
+      return JSON.parse(JSON.stringify(Array.from(deliveries.values())));
+    }
+  };
 }

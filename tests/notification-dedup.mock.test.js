@@ -222,3 +222,155 @@ test('a retry with missing or mismatched saved request data makes no provider ca
   assert.match(e.ledger()[0]['エラー内容'], /台帳と不一致/);
   assert.equal(e.pushes().length, 1);
 });
+
+const V2_RESERVATION = 'c' + 'a'.repeat(24);
+const V2_CUSTOMER = { audience: 'CUSTOMER', recipientKey: 'customer-fixture' };
+const V2_SETTLEMENT = '12345678-0000-4000-8000-000000000001';
+const refundId = 'c' + 'b'.repeat(24);
+
+function v2Event(type, operationKey, safeSnapshot = {}) {
+  return {
+    payloadVersion: 1, type, reservationId: V2_RESERVATION,
+    eventKey: [V2_RESERVATION, type, operationKey].join(':'),
+    occurredAt: '2026-12-08T02:00:00Z',
+    safeSnapshot: { number: 'SS-261208-000001', ...safeSnapshot }
+  };
+}
+
+function v2Env(respond = () => ({ status: 200 })) {
+  const { ctx } = env();
+  let now = Date.parse('2026-12-08T02:00:00Z');
+  const sent = [];
+  const bindings = new Map([[V2_RESERVATION, 'mock:customer']]);
+  const renders = [];
+  const options = {
+    now: () => now,
+    resolveAddress: (id, audience) => audience === 'OPERATIONS' ? 'mock:operations' : bindings.get(id),
+    render: (type, snapshot, audience) => {
+      renders.push({ type, snapshot, audience });
+      return JSON.stringify({ type, snapshot, audience });
+    },
+    send: (request) => {
+      sent.push(request);
+      return respond(request);
+    }
+  };
+  const worker = ctx.createV2NotificationMock_(options);
+  return { worker, bindings, renders, sent, options, advance: (minutes) => { now += minutes * 60_000; } };
+}
+
+const v2Cases = [
+  ['RESERVATION_CHANGED', V2_SETTLEMENT, { number: 'SKY-20261208-ABC123', total: '149000' }],
+  ['ADDITIONAL_PAYMENT_COMPLETED', V2_SETTLEMENT, { number: 'TEST-20261208-ABC123', total: '149000' }],
+  ['RESERVATION_CANCELLED', '4', {}],
+  ['REFUND_COMPLETED', refundId, { refund: '20000', refundType: '一部', cancelled: true }]
+];
+
+for (const [type, operationKey, snapshot] of v2Cases) {
+  test(`V2 mock ${type}: retries the original request and skips replay before and after acceptance`, () => {
+    const accepted = new Map();
+    const e = v2Env((request) => {
+      if (accepted.has(request.retryKey)) return { status: 409, acceptedRequestId: accepted.get(request.retryKey) };
+      accepted.set(request.retryKey, 'verified-mock-request');
+      throw new Error('mock timeout after acceptance');
+    });
+    const event = v2Event(type, operationKey, { ...snapshot, adminReason: 'private fixture', lineUserId: USER });
+    assert.equal(e.worker.enqueueCommitted(event, [V2_CUSTOMER, V2_CUSTOMER]), 'QUEUED');
+    assert.equal(e.worker.runDue(), 1);
+    assert.equal(e.worker.ledger()[0].status, 'RETRY_WAIT');
+    assert.equal(e.worker.enqueueCommitted(event, [V2_CUSTOMER]), 'DUPLICATE');
+    assert.equal(e.worker.runDue(), 0);
+    e.advance(1);
+    assert.equal(e.worker.runDue(), 1);
+    const [row] = e.worker.ledger();
+    assert.equal(row.status, 'ACCEPTED');
+    assert.equal(row.eventKey, event.eventKey);
+    assert.equal(row.reservationId, V2_RESERVATION);
+    assert.equal(row.attempts[1].acceptedRequestId, 'verified-mock-request');
+    assert.deepEqual(e.sent[1], e.sent[0]);
+    assert.deepEqual(JSON.parse(e.sent[0].body).snapshot, { number: event.safeSnapshot.number, ...snapshot });
+    assert.equal(e.renders.length, 1);
+    assert.match(row.retryKey, /^[\da-f-]{36}$/i);
+    assert.equal(e.worker.enqueueCommitted(event, [V2_CUSTOMER]), 'DUPLICATE');
+    assert.equal(e.worker.runDue(), 0);
+    assert.equal(e.worker.ledger().length, 1);
+    assert.equal(e.sent.length, 2);
+    assert.equal(accepted.size, 1);
+  });
+}
+
+test('V2 mock distinguishes refunds by Refund.id and deliveries by audience', () => {
+  const e = v2Env();
+  const first = v2Event('REFUND_COMPLETED', refundId, { refund: '1000' });
+  const next = v2Event('REFUND_COMPLETED', 'c' + 'd'.repeat(24), { refund: '1000' });
+  const ops = { ...V2_CUSTOMER, audience: 'OPERATIONS' };
+  e.worker.enqueueCommitted(first, [ops, V2_CUSTOMER]);
+  e.worker.enqueueCommitted(next, [V2_CUSTOMER]);
+  assert.equal(e.worker.runDue(), 3);
+  assert.equal(new Set(e.sent.map((request) => request.retryKey)).size, 3);
+});
+
+test('V2 mock holds an unnumbered event and uses the internal ID for destination lookup', () => {
+  const e = v2Env();
+  const event = v2Event('RESERVATION_CANCELLED', '4', { number: null });
+  assert.equal(e.worker.enqueueCommitted(event, [V2_CUSTOMER]), 'HELD');
+  assert.equal(e.worker.enqueueCommitted({ ...event, reservationId: 'SKY-20261208-ABC123' }, [V2_CUSTOMER]), 'INVALID_EVENT');
+  const other = v2Event('RESERVATION_CANCELLED', '4');
+  other.reservationId = 'c' + 'z'.repeat(24);
+  other.eventKey = other.eventKey.replace(V2_RESERVATION, other.reservationId);
+  assert.equal(e.worker.enqueueCommitted(other, [V2_CUSTOMER]), 'QUEUED');
+  assert.equal(e.worker.runDue(), 0);
+  assert.equal(e.worker.ledger()[0].status, 'SKIPPED');
+  assert.equal(e.sent.length, 0);
+});
+
+test('V2 mock rejects an unsupported envelope or a numeric JPY amount', () => {
+  const e = v2Env();
+  const event = v2Event('REFUND_COMPLETED', refundId, { refund: 1000 });
+  assert.equal(e.worker.enqueueCommitted(event, [V2_CUSTOMER]), 'INVALID_EVENT');
+  assert.equal(e.worker.enqueueCommitted({ ...event, payloadVersion: 2 }, [V2_CUSTOMER]), 'INVALID_EVENT');
+  assert.equal(e.worker.runDue(), 0);
+  assert.equal(e.worker.ledger().length, 0);
+});
+
+test('V2 mock stops a retry if the original destination is revoked or changes', () => {
+  for (const address of [null, 'mock:different-binding']) {
+    const e = v2Env(() => ({ status: 503 }));
+    e.worker.enqueueCommitted(v2Event('RESERVATION_CHANGED', '2'), [V2_CUSTOMER]);
+    assert.equal(e.worker.runDue(), 1);
+    e.advance(1);
+    e.bindings.set(V2_RESERVATION, address);
+    assert.equal(e.worker.runDue(), 0);
+    assert.equal(e.worker.ledger()[0].status, 'UNKNOWN');
+    assert.equal(e.sent.length, 1);
+  }
+});
+
+test('V2 mock stops permanently after an unverified 409 or expiration', () => {
+  for (const [code, delay] of [[409, 1], [503, 23 * 60]]) {
+    const e = v2Env(() => ({ status: code }));
+    const event = v2Event('RESERVATION_CANCELLED', '4');
+    e.worker.enqueueCommitted(event, [V2_CUSTOMER]);
+    assert.equal(e.worker.runDue(), 1);
+    e.advance(delay);
+    assert.equal(e.worker.runDue(), 0);
+    assert.equal(e.worker.ledger()[0].status, 'UNKNOWN');
+    assert.equal(e.worker.enqueueCommitted(event, [V2_CUSTOMER]), 'DUPLICATE');
+    assert.equal(e.sent.length, 1);
+  }
+});
+
+test('V2 mock applies backoff and stops after the sixth attempt', () => {
+  const e = v2Env(() => ({ status: 503 }));
+  e.worker.enqueueCommitted(v2Event('RESERVATION_CANCELLED', '4'), [V2_CUSTOMER]);
+  assert.equal(e.worker.runDue(), 1);
+  for (const delay of [1, 5, 15, 60, 240]) {
+    assert.equal(e.worker.runDue(), 0);
+    e.advance(delay);
+    assert.equal(e.worker.runDue(), 1);
+  }
+  assert.equal(e.worker.ledger()[0].status, 'UNKNOWN');
+  e.advance(240);
+  assert.equal(e.worker.runDue(), 0);
+  assert.equal(e.sent.length, 6);
+});
