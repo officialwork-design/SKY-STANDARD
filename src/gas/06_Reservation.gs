@@ -105,11 +105,13 @@ function reservationApiFetch_(method, path, payload) {
 }
 
 /** 本人の予約一覧（正規化済み） */
-function listReservationsForUser_(lineUserId) {
+function listReservationsForUser_(lineUserId, exactNumber) {
   if (reservationSource_() === 'api') {
     var r = reservationApiFetch_('get', '/line/reservations?lineUserId=' + encodeURIComponent(lineUserId));
     if (r.status !== 200) throw new Error('reservation_api_error_' + r.status);
-    return (r.body.reservations || []).map(normalizeReservation_)
+    return (r.body.reservations || [])
+      .filter(function (x) { return !exactNumber || (x && x.reservationId === exactNumber); })
+      .map(normalizeReservation_)
       // API 側の不具合で他人の予約が混入しても表示しない（多重防御）
       .filter(function (x) { return x.lineUserId === lineUserId; });
   }
@@ -121,6 +123,9 @@ function listReservationsForUser_(lineUserId) {
 /** 予約と LINE ユーザーの紐付け（予約サイト API が必要） */
 function linkReservation_(sub, reservationId, contact) {
   if (!reservationId || !contact) return { ok: false, error: 'invalid_input' };
+  var input = normalizeReservationIdText_(reservationId);
+  var isV2 = input.indexOf('SS-') === 0;
+  if (isV2 && !RESERVATION_ID_V2_PATTERN.test(input)) return { ok: false, error: 'invalid_input' };
   if (!allowLinkAttempt_(sub)) return { ok: false, error: 'too_many_attempts' };
   if (reservationSource_() !== 'api') {
     // シートには本人確認に使える情報（電話・メール）が予約単位で存在しないため紐付け不可
@@ -128,14 +133,19 @@ function linkReservation_(sub, reservationId, contact) {
   }
   var r = reservationApiFetch_('post', '/line/link', {
     lineUserId: sub,
-    reservationId: String(reservationId).trim().substring(0, 64),
+    reservationId: isV2 ? input : String(reservationId).trim().substring(0, 64),
     contact: String(contact).trim().substring(0, 254)
   });
   if (r.status !== 200 || !r.body.linked) {
     logInfo_('liff.link_rejected', { status: r.status });
     return { ok: false, error: 'not_matched' };
   }
-  var resv = normalizeReservation_(r.body.reservation || {});
+  // 照会 API の契約では reservationId が表示番号。内部 ID の項目は未定義。
+  var confirmed = r.body.reservation;
+  if (isV2 && (r.body.linked !== true || !confirmed || confirmed.reservationId !== input || confirmed.lineUserId !== sub)) {
+    return { ok: false, error: 'not_matched' };
+  }
+  var resv = normalizeReservation_(confirmed || {});
   if (resv.reservationId) {
     resv.lineUserId = sub;
     syncReservationToSheet_(resv);
@@ -258,7 +268,7 @@ function toPublicReservation_(r) {
  * LINE トークでの予約確認（リッチメニュー「予約確認」 postback a=rsv_start）
  *
  *   1.「予約IDを入力してください」と返信し、予約ID の入力待ちにする（10分）
- *   2. 予約IDの形式を検証（予約サイトの形式 SKY-YYYYMMDD-XXXXXX）
+ *   2. 予約IDの形式を検証（SKY-、TEST-、SS-）
  *   3. その LINE アカウントに紐づく予約か確認（予約サイト API、未設定なら「予約管理」シート）
  *        紐づいている → 予約内容を返信（予約変更／キャンセル／オペレーターに相談 のボタン付き）
  *        紐づいていない → 追加の本人確認（ご予約時の電話番号またはメールアドレス）を求める
@@ -277,10 +287,11 @@ function toPublicReservation_(r) {
 
 /** 予約IDの形式（予約サイトの採番 SKY-YYYYMMDD-XXXXXX。テスト予約は TEST-） */
 var RESERVATION_ID_PATTERN = /^(SKY|TEST)-\d{8}-[0-9A-F]{6}$/;
+var RESERVATION_ID_V2_PATTERN = /^SS-\d{8}-[A-HJ-NP-Z2-9]{6}$/;
 
 var RSV_TEXT = {
-  ASK_ID: '🔖 ご予約の確認ですね。\n予約IDを入力してくださいませ。\n（例：SKY-20261101-A1B2C3）',
-  BAD_FORMAT: '🔖 予約IDの形式が正しくないようでございます。\n「SKY-」から始まる予約IDを、もう一度ご入力くださいませ。',
+  ASK_ID: '🔖 ご予約の確認ですね。\n予約IDを入力してくださいませ。\n（例：SKY-20261101-A1B2C3、SS-20261101-AB2CD3）',
+  BAD_FORMAT: '🔖 予約IDの形式が正しくないようでございます。\n「SKY-」または「SS-」から始まる予約IDを、もう一度ご入力くださいませ。',
   TOO_MANY: '🔖 予約IDを確認できませんでした。\nお手数ですが、予約確認メールに記載の予約IDをご確認のうえ、改めてお試しくださいませ。',
   ASK_CONTACT: '🔖 ご本人様確認のため、ご予約時にご登録の電話番号またはメールアドレスをお送りくださいませ。\n' +
     '確認できた場合のみ、ご予約内容をお知らせいたします。',
@@ -299,12 +310,17 @@ var RSV_TEXT = {
     '※この時点では、ご予約はキャンセルされておりません。'
 };
 
-/** 予約IDの正規化（全角→半角、空白除去、大文字）。形式に合わなければ '' */
-function normalizeReservationId_(s) {
+/** 予約IDの表記を統一する（全角→半角、空白除去、ハイフン統一、大文字） */
+function normalizeReservationIdText_(s) {
   var t = String(s || '');
   if (t.normalize) t = t.normalize('NFKC');
-  t = t.replace(/[\s　]/g, '').replace(/[‐－―−ー]/g, '-').toUpperCase();
-  return RESERVATION_ID_PATTERN.test(t) ? t : '';
+  return t.replace(/[\s　]/g, '').replace(/[‐－―−ー]/g, '-').toUpperCase();
+}
+
+/** 正規化した予約IDを返す。形式に合わなければ '' */
+function normalizeReservationId_(s) {
+  var t = normalizeReservationIdText_(s);
+  return RESERVATION_ID_PATTERN.test(t) || RESERVATION_ID_V2_PATTERN.test(t) ? t : '';
 }
 
 /** 予約確認を始める（リッチメニュー「予約確認」・「予約確認」と送信・旧メニュー） */
@@ -333,6 +349,12 @@ function handleReservationInput_(ev, userId, text) {
   var commit = function (fn) { if (__replySent || isVerifiedEvent_()) fn(); };
 
   if (st.step === 'contact' && st.rid) {
+    if (RESERVATION_ID_V2_PATTERN.test(st.rid) && reservationCheckMode_() === 'OFF') {
+      noteReservationCheckOff_();
+      var disabled = replyMessage_(ev.replyToken, withQuickReply_(RSV_TEXT.DISABLED, operatorQuickReply_(st.rid)));
+      commit(function () { clearReservationState_(userId); });
+      return disabled;
+    }
     var contact = normalizeContact_(text);
     if (!contact) {
       return replyMessage_(ev.replyToken, withQuickReply_(RSV_TEXT.ASK_CONTACT, [postbackAction_('入力をやめる', 'a=rsv_cancel', '入力をやめる')]));
@@ -427,7 +449,7 @@ function normalizeContact_(text) {
 function findOwnReservation_(userId, rid) {
   if (!userId || !rid || reservationCheckMode_() === 'OFF') return null;
   if (reservationSource_() !== 'api') return findOwnReservationInSheet_(userId, rid);
-  var list = listReservationsForUser_(userId);
+  var list = listReservationsForUser_(userId, RESERVATION_ID_V2_PATTERN.test(rid) ? rid : '');
   for (var i = 0; i < list.length; i++) {
     if (String(list[i].reservationId).toUpperCase() === rid && (!list[i].lineUserId || list[i].lineUserId === userId)) return list[i];
   }
@@ -439,7 +461,7 @@ var RESERVATION_LOOKUP_COLUMNS = ['予約ID', 'LINEユーザーID', 'プラン�
 
 /**
  * 「予約管理」シートから予約IDで探し、その LINE アカウントに紐づく予約だけを返す（本人確認方式 LINE_LINKED）。
- *   - 予約IDの一致は大文字・小文字・前後の空白を無視
+ *   - SS- は完全一致。SKY-・TEST- は大文字・小文字・前後の空白を無視
  *   - 同じ予約IDが複数行ある場合は、どの行も返さない（誤った予約を表示しない）。エラーログに記録し、担当者が確認する
  *   - LINEユーザーID が空欄・不一致の行は返さない（存在の有無も呼び出し元で区別しない）
  * シートがない・必要な列がない場合は例外（呼び出し元で「確認できません」と案内し、エラーログに記録）。
@@ -452,8 +474,10 @@ function findOwnReservationInSheet_(userId, rid) {
     throw new ConfigError('「予約管理」シートに必要な列がありません: ' + lack.join('、') +
       '（管理メニュー「シート列・設定行の補完」で追加できます）', lack);
   }
+  var isV2 = RESERVATION_ID_V2_PATTERN.test(rid);
   var hits = readRows_(SHEETS.RESERVATIONS).filter(function (row) {
-    return String(row['予約ID'] || '').trim().toUpperCase() === rid;
+    var stored = String(row['予約ID'] || '');
+    return (isV2 ? stored : stored.trim().toUpperCase()) === rid;
   });
   if (!hits.length) return null;
   if (hits.length > 1) {

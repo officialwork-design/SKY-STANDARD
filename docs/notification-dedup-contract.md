@@ -56,6 +56,8 @@ BACK 草案の `NotificationEvent.eventKey` は `<reservationId>:<type>[:<operat
 
 ## Phase 7.4: 業務仕様判断事項
 
+[Phase 7.4 LINE 通知の業務仕様判断フォーム](notification-decision-form-phase74.md)
+
 | 項目 | 選択肢 | 推奨案 | 影響範囲 |
 | --- | --- | --- | --- |
 | 通知対象 | 運航側のみ／連携済み顧客のみ／両方 | 両方。運航側は4種、連携済み顧客は予約変更・キャンセル・返金。 | BACK の宛先設定、顧客の本人確認・同意、配信台帳。追加決済の運航側への通知はイベントの判断に従う。 |
