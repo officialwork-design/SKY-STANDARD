@@ -358,3 +358,28 @@ function sendFlightReminders_() {
   logInfo_('reminder.done', { date: tomorrow, sent: sent });
   return sent;
 }
+
+/* ---------- 共通通知イベントキー（GAS/BACK 二重通知防止・設計検証用） ---------- */
+
+/**
+ * GAS 側で完結する共通イベントキーの試作。BACK 側の NotificationEvent.eventKey と
+ * 突き合わせる本番の採番・永続化位置は未合意のため、ここでは固定順の文字列化と
+ * 検証のみを提供する（docs/notification-dedup-contract.md 参照）。
+ * 名前空間 'notification-event/v1' は GAS の既存冪等キー（予約ID:種別:ID）とは
+ * 別物であることを明示するためのもの。
+ */
+var COMMON_NOTIFICATION_EVENT_NAMESPACE = 'notification-event/v1';
+
+function commonNotificationEventKey_(reservationId, eventType, origin, eventId) {
+  [reservationId, eventType, origin, eventId].forEach(function (v) {
+    if (typeof v !== 'string' || v.length === 0) throw new Error('commonNotificationEventKey_: missing field');
+  });
+  return JSON.stringify([COMMON_NOTIFICATION_EVENT_NAMESPACE, reservationId, eventType, origin, eventId]);
+}
+
+function isValidCommonNotificationEventKey_(key) {
+  var parsed;
+  try { parsed = JSON.parse(key); } catch (e) { return false; }
+  return Array.isArray(parsed) && parsed.length === 5 && parsed[0] === COMMON_NOTIFICATION_EVENT_NAMESPACE &&
+    parsed.slice(1).every(function (v) { return typeof v === 'string' && v.length > 0; });
+}
