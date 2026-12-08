@@ -229,7 +229,12 @@ function createGasEnv(opts = {}) {
         const call = { url, params: params || {} };
         fetchCalls.push(call);
         const r = fetchHandler(url, params || {}, call) || { code: 200, body: '{}' };
-        return { getResponseCode: () => r.code, getContentText: () => (typeof r.body === 'string' ? r.body : JSON.stringify(r.body)) };
+        return {
+          getResponseCode: () => r.code,
+          getContentText: () => (typeof r.body === 'string' ? r.body : JSON.stringify(r.body)),
+          getAllHeaders: () => r.headers || {},
+          getHeaders: () => r.headers || {}
+        };
       }
     },
     Utilities: {

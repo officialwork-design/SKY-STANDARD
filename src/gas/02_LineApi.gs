@@ -4,15 +4,32 @@
  */
 
 /** LINE API エラー */
-function LineApiError(status, body, retryable) {
+function LineApiError(status, body, retryable, retryAfterMs) {
   this.name = 'LineApiError';
   this.status = status;
   this.body = body;
   this.retryable = !!retryable;
+  this.retryAfterMs = retryAfterMs == null ? null : retryAfterMs;
   this.message = 'LINE API error ' + status + ': ' + summarizeLineError_(body);
 }
 LineApiError.prototype = Object.create(Error.prototype);
 LineApiError.prototype.constructor = LineApiError;
+
+/** Retry-After の delay-seconds または HTTP-date をミリ秒に変換する。 */
+function parseRetryAfter_(value, nowMs) {
+  if (value == null) return null;
+  var text = String(value).trim();
+  if (/^\d{1,8}$/.test(text)) return Number(text) * 1000;
+  // Date.parse は負数や小数も日付と解釈するため、HTTP-date の形式だけを渡す。
+  // asctime 形式の HTTP-date も UTC として扱う。
+  var imfFixdate = /^[a-z]{3}, \d{2} [a-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/i;
+  var rfc850 = /^[a-z]+, \d{2}-[a-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT$/i;
+  var asctime = /^[a-z]{3} [a-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/i;
+  if (asctime.test(text)) text += ' GMT';
+  else if (!imfFixdate.test(text) && !rfc850.test(text)) return null;
+  var time = Date.parse(text);
+  return isNaN(time) ? null : Math.max(0, time - nowMs);
+}
 
 function summarizeLineError_(body) {
   try {
@@ -61,7 +78,14 @@ function lineFetch_(method, path, payload, opts) {
   // X-Line-Retry-Key 重複時（409）は既に受理済み＝成功扱い
   if (code === 409 && opts.retryKey) return { status: 409, body: {}, duplicated: true };
   if (code < 200 || code >= 300) {
-    throw new LineApiError(code, text, code === 429 || code >= 500);
+    var retryable = code === 429 || code >= 500;
+    var retryAfterMs = null;
+    if (retryable) {
+      var responseHeaders = (res.getAllHeaders && res.getAllHeaders()) || (res.getHeaders && res.getHeaders()) || {};
+      var key = Object.keys(responseHeaders).find(function (name) { return name.toLowerCase() === 'retry-after'; });
+      if (key) retryAfterMs = parseRetryAfter_(responseHeaders[key], Date.now());
+    }
+    throw new LineApiError(code, text, retryable, retryAfterMs);
   }
   var body = {};
   if (text) { try { body = JSON.parse(text); } catch (e) { body = {}; } }

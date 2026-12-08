@@ -169,7 +169,8 @@ var ADMIN_ACTIONS = {
     var r = retryFailedSends_();
     var lines = Object.keys(r.results).map(function (k) { return '  ' + k + ': ' + r.results[k] + ' 件'; });
     return { ok: true, title: '再送結果', message: '対象 ' + r.targets + ' 件 / 処理 ' + r.processed + ' 件' + (lines.length ? '\n' + lines.join('\n') : '') +
-      (r.expired ? '\n\n【要確認】処理中のまま24時間近く経過した ' + r.expired + ' 件は、重複送信を防ぐため「失敗」にしました。送信ログで確認してください。' : '') };
+      (r.legacyExpired ? '\n\n【要確認】処理中のまま24時間近く経過した ' + r.legacyExpired + ' 件は、重複送信を防ぐため「失敗」にしました。送信ログで確認してください。' : '') +
+      (r.confirmationPending ? '\n\n「確認待ち」にした共通配信 ' + r.confirmationPending + ' 件の受付結果を確認してください。' : '') };
   },
   templates: function () { return adminTemplates_(); },
   /* システム管理 */

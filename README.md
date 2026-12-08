@@ -607,14 +607,35 @@ clasp deploy -i <既存のデプロイID> -d "文言改善"   # 既存のウェ�
 | 特定の顧客にだけ返信しない | 「問い合わせ管理」の「自動返信有効」が FALSE（「お問い合わせ → 自動返信の状況」で確認） |
 | 誰にも返信しない | 「接続・設定診断」でトークン・Webhook の利用（オン）を確認。「エラーログ」シートを確認 |
 
-## テスト
+## LINE 担当機能の検証と運用
+
+公式LINEの予約確認、問い合わせ・有人対応、リッチメニュー、通知・再送を本体 GAS と管理シートで扱います。Web の予約確認画面は LIFF を使います。外部サービスは LINE Messaging API、LINE Login／LIFF、Google Apps Script、Google スプレッドシートです。署名検証リレーを使う構成ではリレー実行環境も必要です。
+
+- Script Properties は `LINE_CHANNEL_ACCESS_TOKEN`、`SPREADSHEET_ID`、`ADMIN_USERS`、`ADMIN_EMAIL`、`RESERVATION_WEBHOOK_SECRET` などを使用します。[スクリプトプロパティ一覧](#4-スクリプトプロパティ一覧本体gas)
+- 設定・運用で使う主なシートは「ID管理」「予約管理」「問い合わせ管理」「通知テンプレート」「送信ログ」「エラーログ」です。
+
+### ローカル検証
 
 ```bash
-npm test          # モックテスト（GAS ロジック・Webhook・管理メニュー・リレー・構文）
-npm run test:e2e  # 予約確認画面のブラウザ確認（Playwright・LIFF/API はモック）
+node --test tests/notification-dedup.mock.test.js
+npm test
+npm run test:e2e
 ```
 
-モックテストは、実際の LINE・Google 環境での動作を保証しません。
+`liff-booking-mock` は、ローカルに `src/web/booking/config.json` がない場合に `config.example.json` からコピーし、テスト用の `liffId` と `apiUrl` を設定して実行します。[LIFF モックの設定手順](docs/mock-environment.md)
+
+```bash
+node tests/e2e/liff-booking-mock.check.js
+node --test --test-name-pattern='^GAS ' tests/e2e/liff-booking-mock.check.js
+```
+
+`npm test` の HTTP リレーで `listen EPERM` が出た場合は、ローカル待受を許可した環境で該当ケースを再実行します。Chromium が起動権限エラーで停止した場合は、ブラウザ起動が可能な環境で LIFF のブラウザ検証を再実行します。
+
+### 送信ログの運用とリリース
+
+共通配信の再送有無は「送信ログ」の「結果」「エラー内容」「次回試行日時」で確認します。「失敗(再試行待ち)」の共通配信は予定時刻に達すると、時間主導トリガーまたは管理メニューの再送操作で処理できます。「確認待ち」は LINE の受付結果を確認するための終端状態です。[通知の重複排除と予約番号の連携契約](docs/notification-dedup-contract.md)
+
+ローカル検証の結果を確認し、個別承認を得てから `clasp push` と既存ウェブアプリのデプロイ更新を行います。反映後は管理メニューの「LINE接続チェック」で反映状況を確認します。[GAS Web アプリのデプロイ・更新手順](#6-gas-web-アプリのデプロイ更新手順)
 
 ## リポジトリ構成
 

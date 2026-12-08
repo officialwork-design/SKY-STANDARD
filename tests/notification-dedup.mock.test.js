@@ -5,7 +5,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createGasEnv } = require('./helpers/gas-env');
+const { createGasEnv, reservationEnvelope } = require('./helpers/gas-env');
 
 function env() {
   return createGasEnv();
@@ -62,8 +62,11 @@ const NOTIFICATION = {
 
 function deliveryEnv(response = () => 200) {
   const e = createGasEnv({
-    props: { LINE_CHANNEL_ACCESS_TOKEN: 'mock-token' },
-    fetch: (url) => ({ code: url.endsWith('/push') ? response() : 200, body: {} })
+    props: { LINE_CHANNEL_ACCESS_TOKEN: 'mock-token', ADMIN_USERS: 'owner@example.com' },
+    fetch: (url) => {
+      const result = url.endsWith('/push') ? response() : 200;
+      return typeof result === 'number' ? { code: result, body: {} } : result;
+    }
   });
   let now = Date.parse('2026-12-08T02:00:00Z');
   e.ctx.Date = class extends Date {
@@ -73,6 +76,7 @@ function deliveryEnv(response = () => 200) {
   e.ctx.SpreadsheetApp.flush = () => {};
   return Object.assign(e, {
     advance: (minutes) => { now += minutes * 60_000; },
+    advanceMs: (ms) => { now += ms; },
     queue: (fields) => e.ctx.queueAndSend_({ ...NOTIFICATION, ...fields }),
     retry: () => e.ctx.retryFailedSends_(),
     pushes: () => e.linePosts('/push'),
@@ -135,16 +139,15 @@ test('retry freezes the LINE request and observes backoff between attempts', () 
   assert.equal(e.ctx.loadPendingPayload_(first.sendId), null);
 });
 
-test('retry window ends exactly 23 hours after the first attempt even with a recent failure', () => {
+test('legacy common row without a scheduled time expires at 23 hours before manual retry', () => {
   const e = deliveryEnv(() => 429);
   const first = e.queue();
-  e.advance(23 * 60 - 1);
-  assert.equal(e.retry().processed, 1);
-  e.advance(1);
+  e.ctx.updateRow_('送信ログ', 2, { '次回試行日時': '', '初回試行日時': '2026-12-08 11:00:00' });
+  e.advance(23 * 60);
   assert.equal(e.retry().expired, 1);
-  assert.equal(e.ledger()[0]['結果'], '失敗');
+  assert.equal(e.ledger()[0]['結果'], '確認待ち');
   assert.match(e.ledger()[0]['エラー内容'], /23時間/);
-  assert.equal(e.pushes().length, 2);
+  assert.equal(e.pushes().length, 1);
   assert.equal(e.ctx.loadPendingPayload_(first.sendId), null);
   assert.equal(e.queue().duplicate, true);
 });
@@ -173,26 +176,27 @@ test('an interrupted initial send is reclaimed after 15 minutes with the same re
 test('interrupted final retry consumes the last attempt and is never reclaimed', () => {
   const e = deliveryEnv(() => 503);
   const first = e.queue();
-  e.advance(1);
-  assert.equal(e.retry().processed, 1);
-  e.advance(5);
-  assert.equal(e.retry().processed, 1);
-  e.advance(15);
+  for (const delay of [1, 5, 15, 60]) {
+    e.advance(delay);
+    assert.equal(e.retry().processed, 1);
+  }
+  e.advance(240);
   const update = e.ctx.updateRow_;
   e.ctx.updateRow_ = (sheet, row, patch) => {
-    if (patch['結果'] === '失敗') throw new Error('simulated interruption before result is recorded');
+    if (patch['結果'] === '確認待ち') throw new Error('simulated interruption before result is recorded');
     return update(sheet, row, patch);
   };
   assert.throws(() => e.retry(), /simulated interruption/);
   e.ctx.updateRow_ = update;
   assert.equal(e.ledger()[0]['結果'], '処理中');
-  assert.equal(e.ledger()[0]['再試行回数'], 3);
+  assert.equal(e.ledger()[0]['再試行回数'], 5);
+  assert.equal(e.ledger()[0]['次回試行日時'], '');
   assert.equal(e.retry().processed, 0);
   e.advance(15);
   assert.equal(e.retry().processed, 0);
-  assert.equal(e.ledger()[0]['結果'], '失敗');
+  assert.equal(e.ledger()[0]['結果'], '確認待ち');
   assert.match(e.ledger()[0]['エラー内容'], /再試行上限/);
-  assert.equal(e.pushes().length, 4);
+  assert.equal(e.pushes().length, 6);
   assert.equal(e.ctx.loadPendingPayload_(first.sendId), null);
 });
 
@@ -205,10 +209,223 @@ test('approval starts the first attempt clock and permanent rejection does not r
   assert.equal(e.retry().processed, 0);
   assert.equal(e.pushes().length, 0);
   assert.equal(e.ctx.approvePendingNotification_(first.sendId, 'mock-approver').result, '失敗');
-  assert.equal(e.ledger()[0]['初回試行日時'], '2026-12-10 11:00:00');
+  assert.equal(e.ledger()[0]['初回試行日時'], '2026-12-10T02:00:00.000Z');
   e.advance(60);
   assert.equal(e.retry().processed, 0);
   assert.equal(e.pushes().length, 1);
+});
+
+const RETRY_WINDOW_MS = 23 * 60 * 60_000;
+
+function assertSameRetryKey(pushes) {
+  assert.ok(pushes[0].params.headers['X-Line-Retry-Key']);
+  assert.equal(new Set(pushes.map((push) => push.params.headers['X-Line-Retry-Key'])).size, 1);
+}
+
+for (const [name, code, headerValue, delayMs] of [
+  ['429 with seconds', 429, () => '600', 600_000],
+  ['429 with HTTP-date', 429, (now) => new Date(now + 600_000).toUTCString(), 600_000],
+  ['429 with invalid header', 429, () => 'garbage', 60_000],
+  ['503 with seconds', 503, () => '600', 600_000]
+]) {
+  test(`common retry schedules ${name}`, () => {
+    let e;
+    e = deliveryEnv(() => e.pushes().length === 1
+      ? { code, headers: { 'rEtRy-AfTeR': headerValue(e.ctx.Date.now()) } }
+      : 200);
+    const now = e.ctx.Date.now();
+    assert.equal(e.queue().result, '失敗(再試行待ち)');
+    assert.equal(Date.parse(e.ledger()[0]['次回試行日時']), now + delayMs);
+    e.advanceMs(delayMs - 1);
+    assert.equal(e.retry().processed, 0);
+    assert.equal(e.pushes().length, 1);
+    e.advanceMs(1);
+    assert.equal(e.retry().results['成功'], 1);
+    assert.equal(e.pushes().length, 2);
+    assertSameRetryKey(e.pushes());
+    assert.equal(e.ledger()[0]['次回試行日時'], '');
+  });
+}
+
+for (const offset of [-1, 0, 1]) {
+  test(`common retry at safety deadline ${offset >= 0 ? '+' : ''}${offset}ms`, () => {
+    let e;
+    // 初回応答までの経過時間で調整し、秒指定の Retry-After で1ms境界を作る。
+    e = deliveryEnv(() => {
+      if (e.pushes().length > 1) return 200;
+      e.advanceMs(RETRY_WINDOW_MS - 600_000 + offset);
+      return { code: 429, headers: { 'Retry-After': '600' } };
+    });
+    const firstAttempt = e.ctx.Date.now();
+    const queued = e.queue();
+    const [row] = e.ledger();
+    if (offset < 0) {
+      assert.equal(queued.result, '失敗(再試行待ち)');
+      assert.equal(Date.parse(row['次回試行日時']), firstAttempt + RETRY_WINDOW_MS - 1);
+      e.advanceMs(599_999);
+      assert.equal(e.retry().processed, 0);
+      e.advanceMs(1);
+      assert.equal(e.retry().results['成功'], 1);
+      assert.equal(e.pushes().length, 2);
+      assertSameRetryKey(e.pushes());
+    } else {
+      assert.equal(queued.result, '確認待ち');
+      assert.equal(row['次回試行日時'], '');
+      assert.match(row['エラー内容'], /23時間.*Retry-After\(ms\): 600000/);
+      assert.equal(e.ctx.loadPendingPayload_(queued.sendId), null);
+      e.advance(700);
+      assert.equal(e.retry().processed, 0);
+      assert.equal(e.queue().duplicate, true);
+      assert.equal(e.pushes().length, 1);
+    }
+  });
+}
+
+test('common retry stops after six attempts even with a short Retry-After', () => {
+  const e = deliveryEnv(() => ({ code: 503, headers: { 'Retry-After': '1' } }));
+  const first = e.queue();
+  for (const delay of [1, 5, 15, 60, 240]) {
+    assert.equal(Date.parse(e.ledger()[0]['次回試行日時']), e.ctx.Date.now() + delay * 60_000);
+    e.advance(delay);
+    assert.equal(e.retry().processed, 1);
+  }
+  const [row] = e.ledger();
+  assert.equal(row['結果'], '確認待ち');
+  assert.equal(row['再試行回数'], 5);
+  assert.equal(row['次回試行日時'], '');
+  assert.match(row['エラー内容'], /再試行上限.*Retry-After\(ms\): 1000/);
+  assert.equal(e.ctx.loadPendingPayload_(first.sendId), null);
+  e.advance(240);
+  assert.equal(e.retry().processed, 0);
+  assert.equal(e.pushes().length, 6);
+  assertSameRetryKey(e.pushes());
+});
+
+test('retry claimed just before the deadline stops if the deadline passes before push', () => {
+  let e;
+  e = deliveryEnv(() => {
+    e.advanceMs(RETRY_WINDOW_MS - 600_001);
+    return { code: 429, headers: { 'Retry-After': '600' } };
+  });
+  const queued = e.queue();
+  assert.equal(queued.result, '失敗(再試行待ち)');
+  e.advance(10);
+  const isPushAllowed = e.ctx.isPushAllowed_;
+  e.ctx.isPushAllowed_ = (userId) => {
+    e.advanceMs(1);
+    return isPushAllowed(userId);
+  };
+  assert.equal(e.retry().results['確認待ち'], 1);
+  assert.equal(e.pushes().length, 1);
+  assert.equal(e.ledger()[0]['次回試行日時'], '');
+  assert.match(e.ledger()[0]['エラー内容'], /23時間.*Retry-After\(ms\): 600000/);
+  assert.equal(e.ctx.loadPendingPayload_(queued.sendId), null);
+});
+
+test('admin retry skips confirmation-pending, expired and unsafely scheduled common deliveries', () => {
+  let reply = { code: 429, headers: { 'Retry-After': '999999' } };
+  const e = deliveryEnv(() => reply);
+  const pending = e.queue();
+  reply = 503;
+  const expired = e.queue({ eventKey: 'expired' });
+  const unsafe = e.queue({ eventKey: 'unsafe schedule' });
+  const now = e.ctx.Date.now();
+  e.ctx.updateRow_('送信ログ', 3, {
+    '初回試行日時': new Date(now - RETRY_WINDOW_MS).toISOString(),
+    '次回試行日時': new Date(now + 60_000).toISOString()
+  });
+  e.ctx.updateRow_('送信ログ', 4, { '次回試行日時': new Date(now + RETRY_WINDOW_MS).toISOString() });
+  assert.equal(e.ctx.adminRun('retryCount').data.count, 0);
+  assert.match(e.ctx.adminRun('retry').message, /確認待ち.*2 件/);
+  for (const [index, prior] of [pending, expired, unsafe].entries()) {
+    const row = e.ledger()[index];
+    assert.equal(row['結果'], '確認待ち');
+    assert.equal(row['次回試行日時'], '');
+    assert.match(row['エラー内容'], /23時間/);
+    assert.equal(e.ctx.loadPendingPayload_(prior.sendId), null);
+  }
+  assert.equal(e.retry().processed, 0);
+  assert.equal(e.pushes().length, 3);
+});
+
+test('common retry falls back to the policy for an existing row without the new column', () => {
+  const e = deliveryEnv(() => e.pushes().length === 1 ? 503 : 200);
+  e.queue();
+  const data = e.sheets['送信ログ'].data;
+  const column = data[0].indexOf('次回試行日時');
+  data.forEach((row) => row.splice(column, 1));
+  e.advanceMs(59_999);
+  assert.equal(e.retry().processed, 0);
+  e.advanceMs(1);
+  assert.equal(e.retry().results['成功'], 1);
+  assert.equal(e.ledger()[0]['次回試行日時'], '');
+  assertSameRetryKey(e.pushes());
+});
+
+test('legacy delivery keeps its three retries and does not use Retry-After', () => {
+  const e = deliveryEnv(() => ({ code: 429, headers: { 'Retry-After': '999999' } }));
+  const first = e.queue({ eventKey: undefined, idempotencyKey: 'legacy-event' });
+  assert.equal(first.result, '失敗(再試行待ち)');
+  for (let i = 0; i < 3; i++) assert.equal(e.retry().processed, 1);
+  assert.equal(e.ledger()[0]['結果'], '失敗');
+  assert.equal(e.retry().processed, 0);
+  assert.equal(e.pushes().length, 4);
+});
+
+for (const [olderCode, newerCode] of [[503, 200], [200, 503]]) {
+  test(`LINE-07: delayed ${olderCode} preserves newer ${newerCode} and its scheduled time`, () => {
+    let finalized;
+    let e;
+    e = deliveryEnv(() => {
+      if (e.pushes().length === 2) {
+        assert.equal(e.ledger()[0]['次回試行日時'], '');
+        return { code: newerCode, headers: { 'Retry-After': '900' } };
+      }
+      e.advance(15);
+      assert.equal(e.retry().processed, 1);
+      [finalized] = e.ledger();
+      if (newerCode === 503) assert.equal(Date.parse(finalized['次回試行日時']), e.ctx.Date.now() + 900_000);
+      e.advance(1);
+      return { code: olderCode, headers: { 'Retry-After': '999999' } };
+    });
+    const older = e.queue();
+    assert.equal(older.superseded, true);
+    assert.deepEqual(e.ledger()[0], finalized);
+    assert.equal(e.ctx.loadPendingPayload_(older.sendId) !== null, newerCode === 503);
+    assert.ok(e.logs.some((line) => line.includes('notify.delivery_superseded')));
+    assert.equal(e.pushes().length, 2);
+    assertSameRetryKey(e.pushes());
+  });
+}
+
+test('parseRetryAfter_ accepts seconds and HTTP dates and rejects invalid input', () => {
+  const { ctx } = env();
+  const now = Date.parse('2026-12-08T02:00:00.123Z');
+  const cases = [
+    ['0', 0], ['  5 ', 5_000], ['99999999', 99_999_999_000],
+    ['Tue, 08 Dec 2026 02:10:00 GMT', 599_877],
+    ['Tuesday, 08-Dec-26 02:10:00 GMT', 599_877],
+    ['Tue Dec  8 02:10:00 2026', 599_877],
+    ['Tue, 08 Dec 2026 01:59:59 GMT', 0],
+    ['-1', null], ['1.5', null], ['garbage', null], [undefined, null], ['', null],
+    ['100000000', null], ['000000001', null]
+  ];
+  for (const [header, expected] of cases) assert.equal(ctx.parseRetryAfter_(header, now), expected, String(header));
+});
+
+test('lineFetch_ falls back to getHeaders and only reads Retry-After for retryable responses', () => {
+  const { ctx } = deliveryEnv();
+  let code = 503;
+  let reads = 0;
+  ctx.UrlFetchApp.fetch = () => ({
+    getResponseCode: () => code,
+    getContentText: () => '{}',
+    getHeaders: () => { reads++; return { 'Retry-After': '5' }; }
+  });
+  assert.throws(() => ctx.lineFetch_('post', '/mock'), (error) => error.retryAfterMs === 5_000);
+  code = 400;
+  assert.throws(() => ctx.lineFetch_('post', '/mock'), (error) => error.retryAfterMs === null);
+  assert.equal(reads, 1);
 });
 
 test('a retry with missing or mismatched saved request data makes no provider call', () => {
@@ -233,12 +450,12 @@ function v2Event(type, operationKey, safeSnapshot = {}) {
     payloadVersion: 1, type, reservationId: V2_RESERVATION,
     eventKey: [V2_RESERVATION, type, operationKey].join(':'),
     occurredAt: '2026-12-08T02:00:00Z',
-    safeSnapshot: { number: 'SS-261208-000001', ...safeSnapshot }
+    safeSnapshot: { number: 'SS-20261208-ABC123', ...safeSnapshot }
   };
 }
 
 function v2Env(respond = () => ({ status: 200 })) {
-  const { ctx } = env();
+  const gas = env();
   let now = Date.parse('2026-12-08T02:00:00Z');
   const sent = [];
   const bindings = new Map([[V2_RESERVATION, 'mock:customer']]);
@@ -255,8 +472,8 @@ function v2Env(respond = () => ({ status: 200 })) {
       return respond(request);
     }
   };
-  const worker = ctx.createV2NotificationMock_(options);
-  return { worker, bindings, renders, sent, options, advance: (minutes) => { now += minutes * 60_000; } };
+  const worker = gas.ctx.createV2NotificationMock_(options);
+  return { gas, worker, bindings, renders, sent, options, advance: (minutes) => { now += minutes * 60_000; } };
 }
 
 const v2Cases = [
@@ -296,8 +513,36 @@ for (const [type, operationKey, snapshot] of v2Cases) {
     assert.equal(e.worker.ledger().length, 1);
     assert.equal(e.sent.length, 2);
     assert.equal(accepted.size, 1);
+    assert.equal(e.gas.rows('送信ログ').length, 0);
+    assert.equal(e.gas.linePosts('/push').length, 0);
   });
 }
+
+test('the GAS reservation webhook does not independently dispatch the four V2 event types', () => {
+  const secret = 'mock-reservation-secret';
+  const e = createGasEnv({ props: { RESERVATION_WEBHOOK_SECRET: secret } });
+  for (const [type, operationKey, snapshot] of v2Cases) {
+    const event = v2Event(type, operationKey, snapshot);
+    const result = e.doPost(reservationEnvelope({
+      ...event, eventId: operationKey, eventType: type,
+      reservation: { reservationId: event.safeSnapshot.number, lineUserId: USER }
+    }, secret));
+    assert.equal(result.error, 'unknown_event_type', type);
+  }
+  assert.equal(e.rows('送信ログ').length, 0);
+  assert.equal(e.linePosts('/push').length, 0);
+});
+
+test('GAS chat lookup rejects the V2 display number that the notification mock carries', () => {
+  const e = v2Env();
+  const event = v2Event('RESERVATION_CANCELLED', '4');
+  assert.equal(e.worker.enqueueCommitted(event, [V2_CUSTOMER]), 'QUEUED');
+  assert.equal(e.worker.runDue(), 1);
+  assert.equal(JSON.parse(e.sent[0].body).snapshot.number, event.safeSnapshot.number);
+  assert.equal(e.gas.ctx.RESERVATION_ID_PATTERN.test(event.safeSnapshot.number), false);
+  assert.equal(e.gas.ctx.RESERVATION_ID_PATTERN.test('SKY-20261208-ABC123'), true);
+  assert.equal(e.gas.ctx.RESERVATION_ID_PATTERN.test('TEST-20261208-ABC123'), true);
+});
 
 test('V2 mock distinguishes refunds by Refund.id and deliveries by audience', () => {
   const e = v2Env();
