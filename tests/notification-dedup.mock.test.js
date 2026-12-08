@@ -450,7 +450,7 @@ function v2Event(type, operationKey, safeSnapshot = {}) {
     payloadVersion: 1, type, reservationId: V2_RESERVATION,
     eventKey: [V2_RESERVATION, type, operationKey].join(':'),
     occurredAt: '2026-12-08T02:00:00Z',
-    safeSnapshot: { number: 'SS-20261208-ABC123', ...safeSnapshot }
+    safeSnapshot: { number: 'SS-20261208-ABCDEF', ...safeSnapshot }
   };
 }
 
@@ -482,6 +482,66 @@ const v2Cases = [
   ['RESERVATION_CANCELLED', '4', {}],
   ['REFUND_COMPLETED', refundId, { refund: '20000', refundType: '一部', cancelled: true }]
 ];
+
+test('LINE-05 deduplicates the same committed SS and SKY event for each recipient using an explicit ID mapping', () => {
+  const customers = [V2_CUSTOMER, { audience: 'OPERATIONS', recipientKey: 'operations-fixture' }];
+  const v2 = v2Event('REFUND_COMPLETED', refundId, { number: 'SS-20261208-ABCDEF', cancelled: true });
+  const legacy = {
+    ...v2, reservationId: undefined, eventKey: undefined,
+    legacyReservationId: 'legacy-record-1', operationKey: refundId,
+    safeSnapshot: { ...v2.safeSnapshot, number: 'SKY-20261208-ABCDEF' }
+  };
+  const mappingRows = [{ legacyReservationId: legacy.legacyReservationId, v2ReservationId: V2_RESERVATION }];
+  for (const first of ['v2', 'legacy']) {
+    const e = v2Env();
+    const worker = e.gas.ctx.createV2NotificationMock_({ ...e.options, mappingRows });
+    const enqueueV2 = () => worker.enqueueCommitted(v2, customers);
+    const enqueueLegacy = () => worker.enqueueLegacyCommitted(legacy, customers);
+    const commands = first === 'v2' ? [enqueueV2, enqueueLegacy] : [enqueueLegacy, enqueueV2];
+    assert.equal(commands[0](), 'QUEUED');
+    assert.equal(commands[1](), 'DUPLICATE');
+    assert.equal(worker.runDue(), 2);
+    assert.equal(commands[1](), 'DUPLICATE');
+    assert.equal(worker.runDue(), 0);
+    assert.deepEqual(e.sent.map((request) => request.address), ['mock:customer', 'mock:operations']);
+    assert.ok(worker.ledger().every((row) => row.reservationId === V2_RESERVATION && row.eventKey === v2.eventKey));
+    assert.equal(e.renders[0].snapshot.number, (first === 'v2' ? v2 : legacy).safeSnapshot.number);
+    assert.equal(v2.safeSnapshot.number, 'SS-20261208-ABCDEF');
+    assert.equal(legacy.safeSnapshot.number, 'SKY-20261208-ABCDEF');
+  }
+});
+
+test('LINE-05 holds missing, invalid and ambiguous mappings without sending or merging', () => {
+  const primary = { legacyReservationId: 'legacy-record-1', v2ReservationId: V2_RESERVATION };
+  const anotherV2 = 'c' + 'd'.repeat(24);
+  const v2 = v2Event('RESERVATION_CHANGED', V2_SETTLEMENT, { number: 'SS-20261208-ABCDEF' });
+  const legacy = {
+    ...v2, operationKey: V2_SETTLEMENT, legacyReservationId: primary.legacyReservationId,
+    safeSnapshot: { ...v2.safeSnapshot, number: 'SKY-20261208-ABCDEF' }
+  };
+  const cases = [
+    ['missing', []],
+    ['missing', [{ ...primary, legacyReservationId: 'legacy-record-2' }]],
+    ['missing', [{ ...primary, legacyReservationId: primary.legacyReservationId.toUpperCase() }]],
+    ['invalid', [{ ...primary, v2ReservationId: v2.safeSnapshot.number }]],
+    ['ambiguous', [primary, { ...primary, v2ReservationId: anotherV2 }]],
+    ['ambiguous', [primary, { ...primary, legacyReservationId: 'legacy-record-2' }]],
+    ['ambiguous', [primary, primary]]
+  ];
+  for (const [reason, mappingRows] of cases) {
+    const e = v2Env();
+    const worker = e.gas.ctx.createV2NotificationMock_({ ...e.options, mappingRows });
+    assert.equal(e.gas.ctx.resolveCanonicalReservation_(legacy.legacyReservationId, mappingRows), null);
+    assert.equal(worker.enqueueLegacyCommitted(legacy, [V2_CUSTOMER]), 'HELD');
+    assert.equal(worker.runDue(), 0);
+    assert.equal(worker.ledger().length, 0);
+    assert.equal(e.sent.length, 0);
+    assert.ok(e.gas.logs.some((line) => line.includes('reservation_mapping.' + reason)));
+    assert.ok(e.gas.rows('エラーログ').some((row) => row['エラー詳細・スタックトレース'].includes('reservation_mapping.' + reason)));
+    assert.ok(e.gas.logs.every((line) => !line.includes(primary.legacyReservationId) && !line.includes(V2_RESERVATION)));
+    assert.equal(worker.enqueueCommitted(v2, [V2_CUSTOMER]), 'QUEUED');
+  }
+});
 
 for (const [type, operationKey, snapshot] of v2Cases) {
   test(`V2 mock ${type}: retries the original request and skips replay before and after acceptance`, () => {
@@ -533,12 +593,14 @@ test('the GAS reservation webhook does not independently dispatch the four V2 ev
   assert.equal(e.linePosts('/push').length, 0);
 });
 
-test('GAS chat lookup rejects the V2 display number that the notification mock carries', () => {
+test('GAS accepts the V2 display number for guidance but excludes it from legacy chat lookup', () => {
   const e = v2Env();
   const event = v2Event('RESERVATION_CANCELLED', '4');
   assert.equal(e.worker.enqueueCommitted(event, [V2_CUSTOMER]), 'QUEUED');
   assert.equal(e.worker.runDue(), 1);
   assert.equal(JSON.parse(e.sent[0].body).snapshot.number, event.safeSnapshot.number);
+  assert.equal(e.gas.ctx.normalizeReservationId_(event.safeSnapshot.number), event.safeSnapshot.number);
+  assert.equal(e.gas.ctx.findOwnReservation_(USER, event.safeSnapshot.number), null);
   assert.equal(e.gas.ctx.RESERVATION_ID_PATTERN.test(event.safeSnapshot.number), false);
   assert.equal(e.gas.ctx.RESERVATION_ID_PATTERN.test('SKY-20261208-ABC123'), true);
   assert.equal(e.gas.ctx.RESERVATION_ID_PATTERN.test('TEST-20261208-ABC123'), true);

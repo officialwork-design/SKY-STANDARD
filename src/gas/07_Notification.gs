@@ -596,7 +596,7 @@ function createV2NotificationMock_(options) {
   function enqueueCommitted(event, recipients) {
     if (!event || event.payloadVersion !== 1 || !Object.prototype.hasOwnProperty.call(snapshotFields, event.type) ||
         typeof event.eventKey !== 'string' || !event.eventKey.trim() ||
-        typeof event.reservationId !== 'string' || !/^c[a-z0-9]{24}$/.test(event.reservationId) ||
+        typeof event.reservationId !== 'string' || !V2_RESERVATION_INTERNAL_ID_PATTERN.test(event.reservationId) ||
         typeof event.occurredAt !== 'string' || !/T.*(?:Z|[+-]\d{2}:\d{2})$/.test(event.occurredAt) ||
         !parseEventTime_(event.occurredAt)) return 'INVALID_EVENT';
     if (events.has(event.eventKey)) return 'DUPLICATE';
@@ -630,6 +630,17 @@ function createV2NotificationMock_(options) {
     deliveriesToAdd.forEach(function (row, key) { deliveries.set(key, row); });
     events.add(event.eventKey);
     return 'QUEUED';
+  }
+
+  // 合成の旧イベントを、確定済み V2 操作と同じ論理イベントとして隔離台帳に渡す。
+  function enqueueLegacyCommitted(event, recipients) {
+    if (!event || typeof event.operationKey !== 'string' || !event.operationKey.trim()) return 'INVALID_EVENT';
+    var canonicalId = resolveCanonicalReservation_(event.legacyReservationId, options.mappingRows);
+    if (!canonicalId) return 'HELD';
+    return enqueueCommitted(Object.assign({}, event, {
+      reservationId: canonicalId,
+      eventKey: [canonicalId, event.type, event.operationKey].join(':')
+    }), recipients);
   }
 
   function attemptDelivery(row) {
@@ -701,6 +712,7 @@ function createV2NotificationMock_(options) {
 
   return {
     enqueueCommitted: enqueueCommitted,
+    enqueueLegacyCommitted: enqueueLegacyCommitted,
     runDue: function () {
       var attempted = 0;
       Array.from(deliveries.values()).forEach(function (row) {
