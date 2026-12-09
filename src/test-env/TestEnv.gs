@@ -65,6 +65,12 @@ function testOut_(title, lines) {
   return text;
 }
 
+function runGroupNotificationTest() {
+  assertAdmin_();
+  testGuard_({ needSheet: true, needLine: true });
+  return runGroupNotificationTest_();
+}
+
 /* ---------- 1. テスト用スプレッドシート ---------- */
 
 /**

@@ -1,0 +1,226 @@
+/**
+ * BACK が確保した運営向け配信を LINE に中継する。
+ * 実配信の状態・試行履歴は BACK が保存する。GAS の送信ログは合成テストだけに使う。
+ */
+var GROUP_NOTIFICATION_TYPES = {
+  REQUEST_RECEIVED: ['新規予約受付', '承認待ち'],
+  REQUEST_APPROVED: ['予約確定', '予約確定'],
+  REQUEST_REJECTED: ['予約否認', '否認確定'],
+  RESERVATION_CHANGE_REQUESTED: ['予約変更申請', '変更申請確認待ち'],
+  RESERVATION_CHANGED: ['予約変更確定', '変更確定'],
+  RESERVATION_CANCELLATION_REQUESTED: ['キャンセル申請', 'キャンセル申請確認待ち'],
+  RESERVATION_CANCELLED: ['キャンセル確定', 'キャンセル確定'],
+  REFUND_COMPLETED: ['返金完了', '返金完了'],
+  PAYMENT_REVIEW_REQUIRED: ['決済状態不明', '決済の照合が必要'],
+  FLIGHT_REMINDER: ['搭乗前日', '搭乗予定'],
+  FLIGHT_CANCELLED: ['天候・運航中止', '運航中止確定']
+};
+var GROUP_LINE_ID_PATTERN = /^C[a-fA-F0-9]{32}$/;
+var GROUP_ROUTE_KEY_PATTERN = /^[a-zA-Z0-9_-]{1,100}$/;
+var GROUP_RETRY_KEY_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+var GROUP_CUID_PATTERN = /^c[a-z0-9]{24}$/;
+var GROUP_RENDER_VERSION = 'group-notification-v1';
+
+function groupRecord_(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function groupIsoDate_(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
+    && isFinite(Date.parse(value));
+}
+
+function validGroupNotification_(p) {
+  if (!groupRecord_(p) || p.payloadVersion !== 1 || p.channel !== 'LINE' || p.audience !== 'OPERATIONS' ||
+      typeof p.type !== 'string' || !Object.prototype.hasOwnProperty.call(GROUP_NOTIFICATION_TYPES, p.type) ||
+      typeof p.reservationId !== 'string' || !GROUP_CUID_PATTERN.test(p.reservationId) ||
+      !groupIsoDate_(p.occurredAt) || typeof p.eventKey !== 'string' ||
+      typeof p.recipientKey !== 'string' || !GROUP_ROUTE_KEY_PATTERN.test(p.recipientKey) ||
+      typeof p.routeVersion !== 'string' || !GROUP_RETRY_KEY_PATTERN.test(p.routeVersion) ||
+      typeof p.retryKey !== 'string' || !GROUP_RETRY_KEY_PATTERN.test(p.retryKey)) return false;
+  var baseKey = p.reservationId + ':' + p.type;
+  if (p.eventKey !== baseKey &&
+      !(p.eventKey.indexOf(baseKey + ':') === 0 && /^[a-zA-Z0-9:_-]{1,160}$/.test(p.eventKey.slice(baseKey.length + 1)))) {
+    return false;
+  }
+  var s = p.safeSnapshot;
+  return groupRecord_(s) && typeof s.number === 'string' && /^(SKY|TEST|SS)-[a-z0-9-]{1,60}$/i.test(s.number) &&
+    groupIsoDate_(s.flightAt) && Number.isInteger(s.passengers) && s.passengers > 0 && groupAmount_(s.total);
+}
+
+function groupAmount_(value) {
+  return typeof value === 'string' && /^\d{1,18}$/.test(value);
+}
+
+/** 設定に誤りがあれば配信を止める。同一グループには1つの宛先キーを割り当てる。 */
+function groupNotificationRoutes_() {
+  var raw = getProp_('GROUP_NOTIFICATION_ROUTES');
+  var routes;
+  try {
+    routes = raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    return null;
+  }
+  if (!groupRecord_(routes)) return null;
+  var seen = Object.create(null);
+  var testGroup = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID').toLowerCase();
+  var valid = Object.keys(routes).every(function (key) {
+    var r = routes[key];
+    if (!GROUP_ROUTE_KEY_PATTERN.test(key) || !groupRecord_(r) || typeof r.groupId !== 'string' ||
+        !GROUP_LINE_ID_PATTERN.test(r.groupId) || !Array.isArray(r.events) || !Array.isArray(r.scopes) ||
+        typeof r.enabled !== 'boolean') return false;
+    var groupId = r.groupId.toLowerCase();
+    if (seen[groupId] || groupId === testGroup) return false;
+    seen[groupId] = true;
+    return r.events.every(function (type) {
+      return typeof type === 'string' && Object.prototype.hasOwnProperty.call(GROUP_NOTIFICATION_TYPES, type);
+    }) && r.scopes.every(function (scope) {
+      return groupRecord_(scope) && Object.keys(scope).every(function (field) {
+        return (field === 'regionId' || field === 'operatorId') &&
+          typeof scope[field] === 'string' && GROUP_ROUTE_KEY_PATTERN.test(scope[field]);
+      });
+    });
+  });
+  return valid ? routes : null;
+}
+
+function groupNotificationAdminBase_() {
+  var url = getProp_('GROUP_NOTIFICATION_ADMIN_BASE_URL');
+  return /^https:\/\/[a-z0-9.-]+\/admin\/(?:reservations|payjp-test\/reservation)$/.test(url) ? url : '';
+}
+
+function groupNotificationRouteVersion_(groupId, adminBase) {
+  return deterministicUuid_(JSON.stringify([GROUP_RENDER_VERSION, groupId, adminBase]));
+}
+
+function groupDisplayText_(value) {
+  return typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim().slice(0, 100) : '';
+}
+
+function groupFlightDisplay_(date) {
+  var d = new Date(date);
+  return {
+    date: Utilities.formatDate(d, 'Asia/Tokyo', 'yyyy年MM月dd日'),
+    time: Utilities.formatDate(d, 'Asia/Tokyo', 'HH:mm')
+  };
+}
+
+function groupReservationFields_(snapshot) {
+  var flight = groupIsoDate_(snapshot.flightAt) ? groupFlightDisplay_(snapshot.flightAt) : {};
+  var options = Array.isArray(snapshot.options) ? snapshot.options.map(groupDisplayText_).filter(Boolean).join('、') : '';
+  if (options.length > 900) options = options.slice(0, 900) + '…';
+  return [
+    ['地域', groupDisplayText_(snapshot.region)],
+    ['プラン', groupDisplayText_(snapshot.plan)],
+    ['搭乗日', flight.date],
+    ['搭乗時間', flight.time],
+    ['人数', Number.isInteger(snapshot.passengers) && snapshot.passengers > 0 ? snapshot.passengers + '名' : ''],
+    ['オプション', options],
+    ['合計金額', groupAmount_(snapshot.total) ? snapshot.total.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円' : '']
+  ].filter(function (field) { return field[1]; }).map(function (field) { return field.join('：'); });
+}
+
+function renderGroupNotification_(p, adminBase, test) {
+  var labels = GROUP_NOTIFICATION_TYPES[p.type];
+  var s = p.safeSnapshot;
+  var lines = [(test ? '【テスト】' : '') + '【' + labels[0] + '】', '', '予約番号：' + s.number]
+    .concat(groupReservationFields_(s));
+  if (p.type === 'RESERVATION_CHANGE_REQUESTED' || p.type === 'RESERVATION_CHANGED') {
+    ['before', 'after'].forEach(function (key) {
+      if (!groupRecord_(s[key])) return;
+      var fields = groupReservationFields_(s[key]);
+      if (fields.length) lines = lines.concat(['', key === 'before' ? '変更前' : '変更後'], fields);
+    });
+    if (p.type === 'RESERVATION_CHANGED' && groupAmount_(s.additionalPayment) && /[1-9]/.test(s.additionalPayment)) {
+      lines.push('追加決済完了：' + s.additionalPayment.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
+    }
+  }
+  if (p.type === 'REFUND_COMPLETED') {
+    if (groupAmount_(s.refund)) lines.push('返金額：' + s.refund.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
+    if (s.cancelled === true) lines.push('予約もキャンセルされました。');
+  }
+  lines.push('状態：' + labels[1]);
+  if (adminBase) lines.push('', '管理画面から予約内容をご確認ください。', adminBase + '/' + p.reservationId);
+  return lines.join('\n');
+}
+
+/** BACK のワーカーは JSON の outcome を読み取り、同じ配信・試行行に反映する。 */
+function handleGroupNotification_(req) {
+  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON') return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
+  var secret = getProp_(PROP_KEYS.RESERVATION_WEBHOOK_SECRET);
+  if (!secret || !Number.isSafeInteger(req.ts) || !isFreshTimestamp_(req.ts) ||
+      typeof req.payload !== 'string' || req.payload.length > 16000 ||
+      !safeEqual_(hmacHex_('group_notification.v1.' + req.ts + '.' + req.payload, secret), req.sig)) {
+    return { outcome: 'FAILED', error: 'GROUP_REQUEST_UNAUTHORIZED' };
+  }
+  var p;
+  try { p = JSON.parse(req.payload); } catch (e) { return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' }; }
+  if (!validGroupNotification_(p)) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
+
+  var routes = groupNotificationRoutes_();
+  var adminBase = groupNotificationAdminBase_();
+  if (!routes || !adminBase || !getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN)) {
+    return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
+  }
+  var route = Object.prototype.hasOwnProperty.call(routes, p.recipientKey) ? routes[p.recipientKey] : null;
+  if (!route || !route.enabled || route.events.indexOf(p.type) === -1 ||
+      p.routeVersion !== groupNotificationRouteVersion_(route.groupId, adminBase) ||
+      !route.scopes.some(function (scope) {
+        return Object.keys(scope).every(function (field) { return scope[field] === p.safeSnapshot[field]; });
+      })) return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
+
+  try {
+    var sent = pushMessage_(route.groupId, renderGroupNotification_(p, adminBase, false), p.retryKey, true);
+    return { outcome: 'ACCEPTED', httpStatus: sent.status, requestId: sent.requestId, acceptedId: sent.acceptedId };
+  } catch (e) {
+    if (!(e instanceof LineApiError)) return { outcome: 'RETRY', error: 'GROUP_TRANSPORT_ERROR' };
+    var meta = { httpStatus: e.status, requestId: e.requestId || null };
+    if (e.status === 409) return Object.assign(meta, { outcome: 'UNKNOWN', error: 'LINE_CONFLICT_UNVERIFIED' });
+    if (e.status === 429 && /monthly|quota|target limit|message limit/i.test(e.body)) {
+      return Object.assign(meta, { outcome: 'FAILED', error: 'LINE_QUOTA' });
+    }
+    return Object.assign(meta, {
+      outcome: e.retryable ? 'RETRY' : 'FAILED',
+      error: e.network ? 'LINE_NETWORK_ERROR' : 'LINE_HTTP_' + e.status,
+      delayMs: e.retryAfterMs
+    });
+  }
+}
+
+/** テスト専用 GAS のエディタから、管理者が合成予約を専用グループに送る。 */
+function runGroupNotificationTest_() {
+  var groupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
+  var runId = getProp_('GROUP_NOTIFICATION_TEST_RUN_ID');
+  var tokenVersion = groupTestTokenVersion_();
+  if (!groupTestTargetAllowed_(groupId, tokenVersion) || !GROUP_ROUTE_KEY_PATTERN.test(runId)) {
+    throw new Error('テスト専用 GAS のグループと実行 ID を確認してください。');
+  }
+  var event = {
+    type: 'REQUEST_RECEIVED',
+    reservationId: 'ctest00000000000000000000',
+    safeSnapshot: { number: 'TEST-000001', plan: 'テスト周遊', region: '東京',
+      flightAt: '2030-01-01T09:00:00.000Z', passengers: 2, total: '98000', options: ['テストオプション'] }
+  };
+  var result = queueAndSend_({
+    eventKey: 'group-notification-test:' + runId,
+    type: event.type,
+    reservationId: event.reservationId,
+    userId: groupId,
+    groupTest: tokenVersion,
+    messages: [{ type: 'text', text: renderGroupNotification_(event, '', true) }]
+  });
+  console.log(JSON.stringify(result));
+  return result;
+}
+
+function groupTestTokenVersion_() {
+  var token = getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN);
+  return token ? deterministicUuid_('group-notification-test-token:' + token) : '';
+}
+
+function groupTestTargetAllowed_(groupId, tokenVersion) {
+  return getProp_('GROUP_NOTIFICATION_TEST') === 'ON' && getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON' &&
+    !!getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN) && GROUP_LINE_ID_PATTERN.test(groupId) &&
+    getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID') === groupId && !!groupNotificationRoutes_() &&
+    tokenVersion === groupTestTokenVersion_();
+}

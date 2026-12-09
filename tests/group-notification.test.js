@@ -1,0 +1,186 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const path = require('node:path');
+const test = require('node:test');
+const { createGasEnv } = require('./helpers/gas-env');
+
+const group = 'C' + '1'.repeat(32);
+const testGroup = 'C' + '2'.repeat(32);
+const id = 'c' + 'a'.repeat(24);
+const adminBase = 'https://admin.example.com/admin/reservations';
+const key = crypto.randomUUID();
+const secret = 'mock-secret';
+
+function setup(types = ['REQUEST_RECEIVED']) {
+  const route = { groupId: group, enabled: true, events: types, scopes: [{ regionId: 'tokyo', operatorId: 'operator-a' }] };
+  const env = createGasEnv({
+    extraFiles: [path.join(__dirname, '../src/test-env/TestEnv.gs')],
+    scriptId: 'mock-test-project',
+    props: {
+      LINE_CHANNEL_ACCESS_TOKEN: 'mock-token', RESERVATION_WEBHOOK_SECRET: secret,
+      ADMIN_USERS: 'owner@example.com', SPREADSHEET_ID: 'mock-sheet',
+      GROUP_NOTIFICATION_ROUTES: JSON.stringify({ 'tokyo-a': route }),
+      GROUP_NOTIFICATION_ADMIN_BASE_URL: adminBase
+    }
+  });
+  env.ctx.SpreadsheetApp.flush = () => {};
+  const payload = {
+    payloadVersion: 1, channel: 'LINE', audience: 'OPERATIONS', type: 'REQUEST_RECEIVED',
+    reservationId: id, eventKey: id + ':REQUEST_RECEIVED', occurredAt: new Date().toISOString(),
+    recipientKey: 'tokyo-a', routeVersion: env.ctx.groupNotificationRouteVersion_(group, adminBase), retryKey: key,
+    safeSnapshot: { number: 'SS-20300101-AB2CD3', flightAt: '2030-01-01T09:00:00.000Z', passengers: 2, total: '98000',
+      regionId: 'tokyo', region: '東京', operatorId: 'operator-a', plan: '東京夜景周遊', options: ['花束'],
+      customer: { name: 'PRIVATE NAME', email: 'private@example.com' }, managementReason: 'PRIVATE REASON' }
+  };
+  function request(data = payload) {
+    const ts = Date.now();
+    const raw = JSON.stringify(data);
+    const sig = crypto.createHmac('sha256', secret).update('group_notification.v1.' + ts + '.' + raw).digest('hex');
+    return { kind: 'group_notification', ts, payload: raw, sig };
+  }
+  return { env, payload, request, route };
+}
+
+test('group webhook is disabled by default and permits only signed, scoped operations delivery', () => {
+  const { env, payload, request, route } = setup();
+  assert.equal(env.doPost(request()).error, 'GROUP_DELIVERY_DISABLED');
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  assert.equal(env.doPost({ ...request(), sig: 'bad' }).error, 'GROUP_REQUEST_UNAUTHORIZED');
+  assert.equal(env.doPost(request({ ...payload, audience: 'CUSTOMER' })).error, 'GROUP_EVENT_INVALID');
+  assert.equal(env.doPost(request({ ...payload, type: 'constructor' })).error, 'GROUP_EVENT_INVALID');
+  assert.equal(env.doPost(request({ ...payload, reservationId: payload.safeSnapshot.number })).error, 'GROUP_EVENT_INVALID');
+  assert.equal(env.doPost(request({ ...payload, eventKey: 'wrong:' + payload.type })).error, 'GROUP_EVENT_INVALID');
+  assert.equal(env.doPost(request({ ...payload, type: 'REQUEST_APPROVED', eventKey: id + ':REQUEST_APPROVED' })).error, 'GROUP_ROUTE_UNAVAILABLE');
+  assert.equal(env.doPost(request({ ...payload, safeSnapshot: { ...payload.safeSnapshot, operatorId: 'operator-b' } })).error, 'GROUP_ROUTE_UNAVAILABLE');
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'tokyo-a': { ...route, groupId: testGroup } });
+  assert.equal(env.doPost(request()).error, 'GROUP_ROUTE_UNAVAILABLE');
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'tokyo-a': route, duplicate: route });
+  assert.equal(env.doPost(request()).error, 'GROUP_CONFIGURATION_INVALID');
+  assert.equal(env.linePosts('/message/push').length, 0);
+});
+
+test('BACK retry preserves the group, payload and retry UUID; only 409 with acceptance ID confirms delivery', () => {
+  const { env, payload, request } = setup();
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  const accepted = new Set();
+  env.setFetch((_, params) => {
+    if (!accepted.size) return { code: 503, body: '{}', headers: { 'rEtRy-AfTeR': '90' } };
+    if (accepted.has(params.headers['X-Line-Retry-Key'])) {
+      return { code: 409, body: '{}', headers: { 'X-Line-Accepted-Request-Id': 'request-accepted' } };
+    }
+    return { code: 409, body: '{}' };
+  });
+
+  const failed = env.doPost(request());
+  assert.equal(failed.outcome, 'RETRY');
+  assert.equal(failed.delayMs, 90000);
+  accepted.add(key); // LINE already accepted this UUID while the caller was awaiting a response.
+  const repeated = env.doPost(request());
+  assert.equal(repeated.outcome, 'ACCEPTED');
+  assert.equal(repeated.acceptedId, 'request-accepted');
+  assert.equal(env.doPost(request({ ...payload, retryKey: crypto.randomUUID() })).outcome, 'UNKNOWN');
+
+  const [first, retry] = env.linePosts('/message/push');
+  assert.deepEqual(first.json, retry.json);
+  assert.equal(first.json.to, group);
+  assert.equal(first.params.headers['X-Line-Retry-Key'], key);
+  assert.equal(retry.params.headers['X-Line-Retry-Key'], key);
+  const body = first.json.messages[0].text;
+  for (const line of ['【新規予約受付】', payload.safeSnapshot.number, '地域：東京', '搭乗日：2030年01月01日',
+    '搭乗時間：18:00', '人数：2名', '合計金額：98,000円', 'オプション：花束', '状態：承認待ち', adminBase + '/' + id]) {
+    assert.ok(body.includes(line), line);
+  }
+  assert.doesNotMatch(body, /PRIVATE|private@example/);
+  assert.equal(env.rows('送信ログ').length, 0);
+});
+
+test('every operation title is rendered; numbers remain unchanged and committed payment/refund are combined as agreed', () => {
+  const types = ['REQUEST_RECEIVED', 'REQUEST_APPROVED', 'REQUEST_REJECTED', 'RESERVATION_CHANGE_REQUESTED',
+    'RESERVATION_CHANGED', 'RESERVATION_CANCELLATION_REQUESTED', 'RESERVATION_CANCELLED', 'REFUND_COMPLETED',
+    'PAYMENT_REVIEW_REQUIRED', 'FLIGHT_REMINDER', 'FLIGHT_CANCELLED'];
+  const titles = ['新規予約受付', '予約確定', '予約否認', '予約変更申請', '予約変更確定', 'キャンセル申請',
+    'キャンセル確定', '返金完了', '決済状態不明', '搭乗前日', '天候・運航中止'];
+  const { env, payload, request } = setup(types);
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  types.forEach((type, i) => {
+    const number = ['SKY-20300101-AA1234', 'TEST-001', 'SS-20300101-AB2CD3'][i % 3];
+    const snapshot = { ...payload.safeSnapshot, number, before: { passengers: 1, total: '85000', email: 'private@example.com' },
+      after: { passengers: 2, total: '98000' }, additionalPayment: '13000', refund: '98000', cancelled: true };
+    const result = env.doPost(request({ ...payload, type, eventKey: id + ':' + type + ':revision-1', safeSnapshot: snapshot }));
+    assert.equal(result.outcome, 'ACCEPTED');
+    const body = env.linePosts('/message/push').at(-1).json.messages[0].text;
+    assert.ok(body.startsWith('【' + titles[i] + '】'));
+    assert.ok(body.includes('予約番号：' + number));
+    assert.doesNotMatch(body, /private@example/);
+    assert.equal(body.includes('追加決済完了：13,000円'), type === 'RESERVATION_CHANGED');
+    if (type === 'RESERVATION_CHANGED') assert.match(body, /変更前\n人数：1名[\s\S]*変更後\n人数：2名/);
+    if (type === 'REFUND_COMPLETED') assert.match(body, /返金額：98,000円\n予約もキャンセルされました/);
+  });
+});
+
+test('successful test sends once per run ID and only to the isolated group', () => {
+  const { env } = setup();
+  assert.throws(() => env.ctx.runGroupNotificationTest());
+  env.props.GROUP_NOTIFICATION_TEST = 'ON';
+  env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
+  env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-1';
+  env.setUser('unregistered@example.com');
+  assert.throws(() => env.ctx.runGroupNotificationTest());
+  env.setUser('owner@example.com');
+  env.setFetch(() => ({ code: 200, body: { basicId: '@686mdyho' } }));
+  assert.throws(() => env.ctx.runGroupNotificationTest());
+  env.setFetch(() => ({ code: 200, body: { basicId: '@test' } }));
+  assert.equal(env.ctx.runGroupNotificationTest().result, '成功');
+  assert.equal(env.ctx.runGroupNotificationTest().duplicate, true);
+  assert.equal(env.rows('送信ログ').length, 1);
+  const [sent] = env.linePosts('/message/push');
+  assert.equal(sent.json.to, testGroup);
+  assert.match(sent.json.messages[0].text, /^【テスト】.*\n\n予約番号：TEST-000001/);
+  assert.equal(env.linePosts('/message/push').length, 1);
+});
+
+test('test ledger obeys Retry-After and retries with the same body and key without contacting production groups', () => {
+  const { env } = setup();
+  env.props.GROUP_NOTIFICATION_TEST = 'ON';
+  env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
+  env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-retry';
+  env.setFetch((url) => url.endsWith('/bot/info')
+    ? { code: 200, body: { basicId: '@test' } }
+    : { code: 429, body: '{}', headers: { 'Retry-After': '90' } });
+  assert.equal(env.ctx.runGroupNotificationTest().result, '失敗(再試行待ち)');
+  const [row] = env.rows('送信ログ');
+  assert.ok(Date.parse(row['次回試行日時']) - Date.parse(row['送信日時']) >= 90000);
+  assert.equal(env.ctx.retryFailedSends_().processed, 0);
+  env.ctx.Date = class extends Date {
+    static now() { return Date.parse(row['次回試行日時']) + 1; }
+  };
+  env.setFetch(() => ({ code: 409, body: '{}', headers: { 'X-Line-Accepted-Request-Id': 'request-test' } }));
+  assert.equal(env.ctx.retryFailedSends_().processed, 1);
+  assert.equal(env.rows('送信ログ')[0]['結果'], '成功');
+  const [first, retry] = env.linePosts('/message/push');
+  assert.deepEqual(first.json, retry.json);
+  assert.equal(first.params.headers['X-Line-Retry-Key'], retry.params.headers['X-Line-Retry-Key']);
+  assert.equal(first.json.to, testGroup);
+  assert.equal(env.mails.length, 0);
+});
+
+test('test retry stops when the channel token changes', () => {
+  const { env } = setup();
+  env.props.GROUP_NOTIFICATION_TEST = 'ON';
+  env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
+  env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-rotated';
+  env.setFetch((url) => url.endsWith('/bot/info')
+    ? { code: 200, body: { basicId: '@test' } }
+    : { code: 503, body: '{}' });
+  assert.equal(env.ctx.runGroupNotificationTest().result, '失敗(再試行待ち)');
+  const next = Date.parse(env.rows('送信ログ')[0]['次回試行日時']);
+  env.ctx.Date = class extends Date {
+    static now() { return next + 1; }
+  };
+  env.props.LINE_CHANNEL_ACCESS_TOKEN = 'other-token';
+  assert.equal(env.ctx.retryFailedSends_().processed, 1);
+  assert.equal(env.rows('送信ログ')[0]['結果'], '対象なし');
+  assert.equal(env.linePosts('/message/push').length, 1);
+});

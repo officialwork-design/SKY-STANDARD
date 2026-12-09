@@ -42,6 +42,17 @@ function summarizeLineError_(body) {
   }
 }
 
+function lineResponseHeader_(res, name) {
+  var headers = (res.getAllHeaders && res.getAllHeaders()) || (res.getHeaders && res.getHeaders()) || {};
+  var key = Object.keys(headers).find(function (k) { return k.toLowerCase() === name; });
+  return key ? headers[key] : null;
+}
+
+function lineResponseId_(res, name) {
+  var value = lineResponseHeader_(res, name);
+  return typeof value === 'string' && /^[a-zA-Z0-9-]{1,80}$/.test(value) ? value : null;
+}
+
 /**
  * LINE API 呼び出し共通。
  * 429 / 5xx は retryable=true として LineApiError を投げる。
@@ -76,20 +87,27 @@ function lineFetch_(method, path, payload, opts) {
   var code = res.getResponseCode();
   var text = res.getContentText();
   // X-Line-Retry-Key 重複時（409）は既に受理済み＝成功扱い
-  if (code === 409 && opts.retryKey) return { status: 409, body: {}, duplicated: true };
+  var acceptedId = opts.groupDelivery ? lineResponseId_(res, 'x-line-accepted-request-id') : null;
+  var requestId = opts.groupDelivery ? lineResponseId_(res, 'x-line-request-id') : null;
+  if (code === 409 && opts.retryKey && (!opts.groupDelivery || acceptedId)) {
+    var duplicate = { status: 409, body: {}, duplicated: true };
+    if (opts.groupDelivery) Object.assign(duplicate, { requestId: requestId, acceptedId: acceptedId });
+    return duplicate;
+  }
   if (code < 200 || code >= 300) {
     var retryable = code === 429 || code >= 500;
     var retryAfterMs = null;
     if (retryable) {
-      var responseHeaders = (res.getAllHeaders && res.getAllHeaders()) || (res.getHeaders && res.getHeaders()) || {};
-      var key = Object.keys(responseHeaders).find(function (name) { return name.toLowerCase() === 'retry-after'; });
-      if (key) retryAfterMs = parseRetryAfter_(responseHeaders[key], Date.now());
+      retryAfterMs = parseRetryAfter_(lineResponseHeader_(res, 'retry-after'), Date.now());
     }
-    throw new LineApiError(code, text, retryable, retryAfterMs);
+    var failure = new LineApiError(code, text, retryable, retryAfterMs);
+    if (opts.groupDelivery) failure.requestId = requestId;
+    throw failure;
   }
   var body = {};
   if (text) { try { body = JSON.parse(text); } catch (e) { body = {}; } }
-  return { status: code, body: body };
+  var success = { status: code, body: body };
+  return opts.groupDelivery ? Object.assign(success, { requestId: requestId, acceptedId: acceptedId }) : success;
 }
 
 /** メッセージ配列を正規化（文字列はテキストメッセージに、最大5件） */
@@ -140,12 +158,12 @@ function replyMessage_(replyToken, messages) {
 /**
  * プッシュメッセージ。retryKey（UUID）を指定すると LINE 側でも重複送信が防止される。
  */
-function pushMessage_(to, messages, retryKey) {
+function pushMessage_(to, messages, retryKey, groupDelivery) {
   if (!to) throw new Error('送信先が未指定です');
   return lineFetch_('post', '/v2/bot/message/push', {
     to: to,
     messages: normalizeMessages_(messages)
-  }, { retryKey: retryKey });
+  }, { retryKey: retryKey, groupDelivery: groupDelivery });
 }
 
 /** プロフィール取得（失敗時 null） */

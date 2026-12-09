@@ -39,6 +39,7 @@ function build() {
 
   fs.writeFileSync(path.join(OUT, '.clasp.json.example'),
     JSON.stringify({ scriptId: '<テスト用GASプロジェクトのスクリプトID>', rootDir: '.' }, null, 2) + '\n');
+  fs.writeFileSync(path.join(OUT, '.claspignore'), 'all-in-one.gs\n');
 
   const clasp = path.join(OUT, '.clasp.json');
   if (fs.existsSync(clasp) && JSON.parse(fs.readFileSync(clasp, 'utf8')).scriptId === PROD_SCRIPT_ID) {

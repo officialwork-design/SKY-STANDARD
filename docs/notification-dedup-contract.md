@@ -69,3 +69,48 @@ BACK 草案の `NotificationEvent.eventKey` は `<reservationId>:<type>[:<operat
 | 返金 | キャンセルと返金が同時確定した場合、宛先ごとに `REFUND_COMPLETED` 1通でキャンセルも伝える。部分返金は確定した `Refund.id` ごとに1通。同一 `Refund.id` の再処理は同じイベント。 |
 | 通知文面 | BACK の `src/lib/notifications/templates.ts` が正本。運航側・顧客向け文面の利用承認まで、対応する GAS テンプレートは `有効=OFF`。 |
 | V2 番号の予約確認 | `SS-` は V2 予約確認画面へ案内する。本人確認、照会元、案内 URL は実連携前に決定する。 |
+
+## 運営 LINE グループ向け GAS アダプター
+
+BACK の `NotificationDelivery` と `NotificationDeliveryAttempt` を正本とする。BACK ワーカーが確保した `LINE / OPERATIONS` 配信行について、従来の直接プッシュから GAS に送信経路を切り替える場合に使用する。同じ配信行で直接プッシュと GAS を併用しない。切り替え前のイベントを一括起票しない。
+
+### 署名と配信行
+
+- BODY は `{ "kind": "group_notification", "ts": <epoch ms>, "payload": "<JSON文字列>", "sig": "<小文字のhex>" }`。署名は既存の `RESERVATION_WEBHOOK_SECRET` による HMAC-SHA256 で、対象文字列は `group_notification.v1.<ts>.<payload>`。同じ配信行の再送は、同じ `payload` に対し新しい `ts` で署名する。
+- `payload` に共通イベントの6項目（`payloadVersion: 1`、`eventKey`、`type`、`reservationId`、`occurredAt`、`safeSnapshot`）と `channel: "LINE"`、`audience: "OPERATIONS"`、`recipientKey`、`routeVersion`、`retryKey` を入れる。`recipientKey` は BACK の運営宛先キー、`retryKey` は保存済み配信行の `idempotencyKey`（UUID v4）。予約番号は表示用。旧予約を連携する場合は、先に内部 ID の承認済み対応表で解決する。
+- `routeVersion` は UTF-8 の `JSON.stringify(["group-notification-v1", groupId, adminBaseUrl])` の SHA-256 の先頭16バイトを UUID にした値。UUID のバージョンビットは 4、バリアントは RFC 4122 にそろえる。BACK が宛先設定とともに固定し、再送で再計算しない。宛先・管理画面 URL・描画版の変更で古い配信は停止する。BACK は各試行前に配信行の宛先の有効性を確認する。
+- 返信の JSON を読む。`outcome` は `ACCEPTED`、`RETRY`、`FAILED`、`UNKNOWN`。取得できた LINE の `httpStatus`、`requestId`、`acceptedId`、`delayMs` を同じ配信行の試行へ反映する。通信断・GAS 5xx・予期しない応答（`outcome` がない応答を含む）は同じキーで BACK のポリシーに従って再試行する。受付 ID のない LINE 409 は `UNKNOWN`。LINE の月間上限による 429 は `FAILED`。GAS は実配信の再送を起票しない。
+
+### 宛先設定
+
+独立 GAS の Script Properties に設定する。`GROUP_NOTIFICATION_LIVE` の既定は OFF（未設定を含む）。`GROUP_NOTIFICATION_ADMIN_BASE_URL` は認証付き管理画面の HTTPS 一覧パス（末尾は `/admin/reservations` または `/admin/payjp-test/reservation`）。詳細リンクには内部 CUID を付ける。`GROUP_NOTIFICATION_ROUTES` の例は次のとおり。
+
+```json
+{
+  "operations-tokyo-a": {
+    "groupId": "<確認済みLINEグループID>",
+    "enabled": true,
+    "events": ["REQUEST_RECEIVED", "REQUEST_APPROVED"],
+    "scopes": [{"regionId": "tokyo", "operatorId": "operator-a"}]
+  }
+}
+```
+
+`scopes` の各要素は完全一致の条件。複数要素は OR、1要素内は AND。地域だけ、会社だけ、全域（明示的な `{}`）を指定できる。地域・会社の照合値が未提供の場合、該当条件付きの宛先では配信を停止する。1グループにつき1宛先キーを割り当て、条件とイベントをその設定にまとめる。テストグループを運営ルートに含めると設定エラーになる。
+
+### 起票と表示項目
+
+| 通知 | GAS が受ける種別 | BACK の現状 |
+| --- | --- | --- |
+| 新規予約・承認・否認 | `REQUEST_RECEIVED` / `REQUEST_APPROVED` / `REQUEST_REJECTED` | 起票あり |
+| 予約変更申請 | `RESERVATION_CHANGE_REQUESTED` | 連携案。申請保存時の起票が必要 |
+| 予約変更確定・追加決済完了 | `RESERVATION_CHANGED` | 変更確定の起票あり。確定した追加決済額を `additionalPayment` で渡し、一通に記載 |
+| キャンセル申請 | `RESERVATION_CANCELLATION_REQUESTED` | 連携案。申請保存時の起票が必要 |
+| キャンセル確定・返金完了 | `RESERVATION_CANCELLED` / `REFUND_COMPLETED` | 起票あり。同時確定は既存の LINE 向け返金イベントの `cancelled: true` を使用 |
+| 決済状態不明 | `PAYMENT_REVIEW_REQUIRED` | 起票あり |
+| 搭乗前日 | `FLIGHT_REMINDER` | BACK の現行 LINE 経路は顧客専用。運営向け配信行の作成が必要 |
+| 天候・運航中止 | `FLIGHT_CANCELLED` | 連携案。運航中止確定を区別できる起票が必要。返金・取消同時確定ではイベントを併送せず、確定済み返金イベントに集約する既存ルールを維持 |
+
+`safeSnapshot` の表示必須項目は `number`、`flightAt`、`passengers`、`total`。`plan`、`refund`、`cancelled` は既存の項目。地域・運航会社のルーティングには `regionId` と `operatorId`、表示には `region` と `options`（名称の配列）を追加する。変更の `before` / `after` は `region`、`plan`、`flightAt`、`passengers`、`options`、`total` を使用する。BACK は表示用項目をカタログ値・予約項目から組み立て、顧客の入力欄や管理メモを渡さない。GAS は表示項目を列挙し、未定義の項目を無視する。金額は JPY の数字列、日時は ISO 8601（表示は JST）。
+
+テスト用の合成予約は既存の GAS 送信ログに記録する。操作手順は [README](../README.md#運営-line-グループ通知) を参照。

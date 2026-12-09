@@ -233,7 +233,10 @@ function deliver_(sendId, row, n, retryCount, firstAttempt) {
   var messages = common ? n.messages : null;
   if (!n.userId) {
     result = SEND_RESULT.NO_TARGET;
-  } else if (!isPushAllowed_(n.userId)) {
+  } else if (n.groupTest && !groupTestTargetAllowed_(n.userId, n.groupTest)) {
+    result = SEND_RESULT.NO_TARGET;
+    error = 'テスト通知の宛先またはチャネルが無効';
+  } else if (!n.groupTest && !isPushAllowed_(n.userId)) {
     result = SEND_RESULT.BLOCKED;
   } else if (!messages) {
     var body = getTemplate_(n.templateId, getCustomerLanguage_(n.userId));
@@ -255,12 +258,16 @@ function deliver_(sendId, row, n, retryCount, firstAttempt) {
   }
   if (!result) {
     try {
-      pushMessage_(n.userId, messages, deterministicUuid_(n.idempotencyKey));
+      pushMessage_(n.userId, messages, deterministicUuid_(n.idempotencyKey), !!n.groupTest);
       result = SEND_RESULT.SUCCESS;
     } catch (e) {
       error = e.message || String(e);
       var retryable = e.retryable || !(e instanceof LineApiError);
       result = retryable && (common || retryCount < APP.MAX_SEND_RETRY) ? SEND_RESULT.RETRY_WAIT : SEND_RESULT.FAILED;
+      if (n.groupTest && e instanceof LineApiError && e.status === 409) {
+        result = SEND_RESULT.CONFIRMATION_PENDING;
+        error = 'LINE_CONFLICT_UNVERIFIED';
+      }
       if (common && e instanceof LineApiError) retryAfterMs = e.retryAfterMs;
       logError_('notify.push_failed', e, { sendId: sendId, type: n.type });
     }
@@ -309,6 +316,7 @@ function deliver_(sendId, row, n, retryCount, firstAttempt) {
     updateRow_(SHEETS.SEND_LOG, row, { '結果': result, 'エラー内容': error.substring(0, 500), '送信日時': nowString_(), '再試行回数': retryCount });
     if (result !== SEND_RESULT.RETRY_WAIT) deletePendingPayload_(sendId);
   }
+  if (n.groupTest) return { result: result, sendId: sendId };
   if (result === SEND_RESULT.FAILED) {
     notifyAdmin_('【通知失敗】' + n.type, '通知の送信に失敗しました。\n送信ID：' + sendId + '\n予約ID：' + (n.reservationId || '') + '\nエラー：' + error.substring(0, 200));
   } else if (result === SEND_RESULT.CONFIRMATION_PENDING) {
@@ -321,7 +329,7 @@ function deliver_(sendId, row, n, retryCount, firstAttempt) {
 function savePendingPayload_(sendId, n) {
   PropertiesService.getScriptProperties().setProperty('PENDING_' + sendId, JSON.stringify({
     userId: n.userId, templateId: n.templateId, type: n.type, reservationId: n.reservationId,
-    eventId: n.eventId, idempotencyKey: n.idempotencyKey, vars: n.vars, messages: n.messages
+    eventId: n.eventId, idempotencyKey: n.idempotencyKey, vars: n.vars, messages: n.messages, groupTest: n.groupTest
   }));
 }
 function loadPendingPayload_(sendId) {
