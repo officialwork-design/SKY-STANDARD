@@ -69,6 +69,8 @@ cp src/web/booking/config.example.json src/web/booking/config.json
 ```
 
 - `config.json` は `.gitignore` 済み。ホスティング側で配置してください。
+- `index.html` の `app.js` と `style.css` の参照に付ける `?v=` は、`src/gas/00_Config.gs` のビルド ID と揃えます。このリリースは `2026-12-10.2` です。
+- 配備前に現在の `index.html`・`app.js`・`style.css` を一組で保存します。配備と切り戻しでは、対象版の3ファイルを一つのリリースとして反映します。反映後は、配信された HTML が参照する版の JS・CSS が取得できることを確認します。
 - 既存の予約サイトに同等の本人認証付きマイページがある場合は、この画面は使わず `予約確認URL` にそのページを設定してください。
 
 ## 5. 実環境テスト（チェックリスト）

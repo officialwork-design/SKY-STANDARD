@@ -18,6 +18,13 @@
 
   function show(id) {
     VIEWS.forEach(function (v) { $(v).hidden = v !== id; });
+    if (id === 'view-empty') {
+      var hasReservations = state.reservations.length > 0;
+      var numberBack = $('btn-number-back');
+      var linkHeading = $('link-heading');
+      if (numberBack) numberBack.hidden = !hasReservations;
+      if (linkHeading) linkHeading.textContent = hasReservations ? '予約番号で確認する' : 'ご予約が見つかりません';
+    }
     $('footer-actions').hidden = !(id === 'view-list' || id === 'view-detail' || id === 'view-empty');
     $('btn-inquiry').textContent = id === 'view-empty' ? 'LINEで問い合わせる' : 'このご予約について問い合わせる';
     window.scrollTo(0, 0);
@@ -158,32 +165,58 @@
     return id.normalize('NFKC').replace(/[\s　]/g, '').replace(/[‐－―−ー]/g, '-').toUpperCase().indexOf('SS-') === 0;
   }
 
+  function linkSubmitButton() {
+    return $('link-submit') || $('link-form').querySelector('button[type="submit"]');
+  }
+
+  function hideV2Guidance() {
+    var guidance = $('v2-guidance');
+    if (guidance) guidance.hidden = true;
+  }
+
   function updateLinkForm() {
     var id = $('link-id').value.trim();
     var needsContact = !!id && !isV2ReservationNumber(id);
-    $('link-contact-field').hidden = !needsContact;
-    $('link-contact').disabled = !needsContact;
-    $('link-contact').required = needsContact;
-    $('link-submit').textContent = needsContact ? '本人確認して表示する' : '予約番号を確認する';
+    var contact = $('link-contact');
+    var field = $('link-contact-field') || contact.closest('label');
+    if (field) field.hidden = !needsContact;
+    contact.disabled = !needsContact;
+    contact.required = needsContact;
+    linkSubmitButton().textContent = needsContact ? '本人確認して表示する' : '予約番号を確認する';
     $('link-msg').textContent = '';
-    $('v2-guidance').hidden = true;
+    hideV2Guidance();
   }
 
   function showV2Guidance(guidance) {
     guidance = guidance || {};
+    var panel = $('v2-guidance');
+    var text = $('v2-guidance-text');
     var link = $('v2-guidance-link');
     // URL と許可ホストの照合は GAS で行う。
     var url = typeof guidance.url === 'string' && /^https:\/\//i.test(guidance.url) ? guidance.url : '';
+    var message = guidance.text || 'LINEでお問い合わせください。';
+    if (!panel || !text || !link) {
+      var msg = $('link-msg');
+      msg.textContent = message;
+      if (url) {
+        var fallbackLink = document.createElement('a');
+        fallbackLink.href = url;
+        fallbackLink.textContent = 'V2 予約確認画面を開く';
+        msg.appendChild(document.createElement('br'));
+        msg.appendChild(fallbackLink);
+      }
+      return;
+    }
     if (url) link.href = url;
     else link.removeAttribute('href');
     link.hidden = !url;
-    $('v2-guidance-text').textContent = guidance.text || 'LINEでお問い合わせください。';
-    $('v2-guidance').hidden = false;
+    text.textContent = message;
+    panel.hidden = false;
   }
 
   function onLinkSubmit(ev) {
     ev.preventDefault();
-    var submit = $('link-submit');
+    var submit = linkSubmitButton();
     if (submit.disabled) return;
     var id = $('link-id').value.trim();
     var v2 = isV2ReservationNumber(id);
@@ -194,7 +227,7 @@
       request.contact = $('link-contact').value.trim();
       if (!request.contact) { msg.textContent = '予約番号と電話番号またはメールアドレスを入力してください。'; return; }
     }
-    $('v2-guidance').hidden = true;
+    hideV2Guidance();
     msg.textContent = '確認しています…';
     submit.disabled = true;
     function isCurrentInput() { return $('link-id').value.trim() === id; }
@@ -262,6 +295,18 @@
     $('btn-retry').addEventListener('click', start);
     $('btn-relogin').addEventListener('click', relogin);
     $('btn-back').addEventListener('click', function () { renderList(state.reservations); });
+    var enterNumber = $('btn-enter-number');
+    var numberBack = $('btn-number-back');
+    if (enterNumber && numberBack) {
+      enterNumber.addEventListener('click', function () {
+        show('view-empty');
+        $('link-id').focus();
+      });
+      numberBack.addEventListener('click', function () {
+        show('view-list');
+        enterNumber.focus();
+      });
+    }
     $('btn-inquiry').addEventListener('click', onInquiry);
     $('link-id').addEventListener('input', updateLinkForm);
     $('link-form').addEventListener('submit', onLinkSubmit);

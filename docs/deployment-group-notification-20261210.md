@@ -6,7 +6,7 @@
 
 1. `npm test` の結果を確認する。対象 GAS のスクリプト ID、現行バージョン 14、既存デプロイ ID、Web アプリのアクセス設定を制限された運用記録に控える。本番シートの「拡張機能 → Apps Script」で `SkyStandard` の参照先を開き、ライブラリ ID、`developmentMode`（`true` は HEAD、`false` は固定版）、`version`、管理メニューの復元元の版番号を控える。HEAD の場合は下記の `clasp pull --versionNumber 14` で版 14 のコードとマニフェストを配備前に取得し、管理メニューの復元元として保管する。配備前の HEAD に必要な変更がある場合は、その保存済みコードも別の空ディレクトリで `clasp pull` して控え、採用する復元元を配備前に確定する。
 2. 本番 GAS の `GROUP_NOTIFICATION_LIVE` が未設定または `OFF` であることを確認し、`OFF` を明示してから `clasp push` する。対象は `src/gas`。本番シートがライブラリ HEAD を参照する場合、保存済みコードの変更はこの時点で管理メニューにも反映される。固定版を参照する場合は配備前に記録した版で動作を確認する。
-3. Apps Script の「デプロイを管理」で既存 Web アプリを編集し、「新バージョン」で更新する。CLI を使う場合は `clasp deploy -i <既存デプロイID> -d "運営LINEグループ通知"`。既存デプロイの `/exec` URL、実行ユーザー、アクセス設定を確認する。「LINE接続チェック」の Web アプリ版表示で `2026-12-10.1` を確認する。
+3. Apps Script の「デプロイを管理」で既存 Web アプリを編集し、「新バージョン」で更新する。CLI を使う場合は `clasp deploy -i <既存デプロイID> -d "運営LINEグループ通知"`。既存デプロイの `/exec` URL、実行ユーザー、アクセス設定を確認する。「LINE接続チェック」の Web アプリ版表示で `2026-12-10.2` を確認する。
 
 ## 2. Script Properties を確認し、OFF のまま配備確認する
 
@@ -115,4 +115,4 @@
 
 - WEB の V2 は与信成立後に `REQUEST_RECEIVED` を起票する。参照した WEB の GAS 呼び出しは V2 運営通知、LINE Webhook リレー、有人対応状態、チャット API。旧 `reservation_event` の送信元は確認されなかった。旧 GAS の `BOOKING_RECEIVED` は予約管理シートへの同期と、予約に紐づく顧客宛の通知を扱う。
 - WEB カレンダーの当日選択は公式 LINE への「お問い合わせ」を表示する。LINE トークで「お問い合わせ」→「フライト予約について」→「オペレーターに相談」と進み、希望日時・人数などを送ると受付 ID が発行される。運営通知は既存の問い合わせ通知設定を使う。
-- LINE の「予約確認」は SKY-／TEST- の本人確認と、SS- の V2 案内に対応する。旧 LIFF の修正は `src/web/booking/` の静的ファイルを既存の LIFF ホスティングに反映する。SS- のリンクを表示するには ID管理の `V2_RESERVATION_CONFIRM_URL` と Script Properties の `V2_RESERVATION_CONFIRM_ALLOWED_HOST` が必要。旧 LIFF では SS- を入力し、連絡先なしで承認済みの V2 リンクが表示されることと、案内先が未設定の環境では LINE の問い合わせに進めることを確認する。
+- LINE の「予約確認」は SKY-／TEST- の本人確認と、SS- の V2 案内に対応する。LIFF の配備と切り戻しでは、[予約確認画面の配備手順](deployment.md#4-予約確認画面liff)に従い、対象版の HTML・JS・CSS を一組で反映する。SS- のリンクを表示するには ID管理の `V2_RESERVATION_CONFIRM_URL` と Script Properties の `V2_RESERVATION_CONFIRM_ALLOWED_HOST` が必要。予約一覧の「別の予約番号を入力する」から SS- を入力し、連絡先なしで承認済みの V2 リンクが表示されることと、案内先が未設定の環境では LINE の問い合わせに進めることを確認する。

@@ -16,12 +16,24 @@ const PAGE_URL = ORIGIN + '/index.html';
 const API_URL = 'https://gas-booking.test/exec';
 const SDK_URL = 'https://static.line-scdn.net/liff/edge/2/sdk.js';
 const CONFIG = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
+const BUILD = fs.readFileSync(path.join(ROOT, '../../gas/00_Config.gs'), 'utf8').match(/\bBUILD: '([^']+)'/)[1];
 const ASSETS = new Map([
-  [PAGE_URL, 'index.html'],
-  [ORIGIN + '/style.css', 'style.css'],
-  [ORIGIN + '/app.js', 'app.js']
+  [ORIGIN + '/style.css?v=' + BUILD, 'style.css'],
+  [ORIGIN + '/app.js?v=' + BUILD, 'app.js']
 ]);
 let browserPromise;
+
+function legacyHtml() {
+  // PR の変更前の参照とフォーム構造を再現し、JS は現行版を配信する。
+  return fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8')
+    .replaceAll('?v=' + BUILD, '')
+    .replace(/ *<div class="actions">\s*<button id="btn-enter-number"[^\n]*\n\s*<\/div>/, '')
+    .replace(/ *<button id="btn-number-back"[^\n]*\n/, '')
+    .replace(/ id="(?:link-heading|link-submit)"/g, '')
+    .replace(' id="link-contact-field" class="field" hidden', ' class="field"')
+    .replace(' maxlength="254" disabled', ' maxlength="254" required')
+    .replace(/ *<div id="v2-guidance" hidden>[\s\S]*?<\/div>/, '');
+}
 
 function launchBrowser() {
   let chromium;
@@ -53,8 +65,14 @@ async function openScenario(context, scenario, gas, requests, blocked, routeErro
     const url = request.url();
     const method = request.method();
 
-    if (method === 'GET' && ASSETS.has(url)) {
-      return route.fulfill({ path: path.join(ROOT, ASSETS.get(url)) });
+    if (method === 'GET' && url === PAGE_URL) {
+      return scenario.legacyHtml
+        ? route.fulfill({ contentType: 'text/html; charset=utf-8', body: legacyHtml() })
+        : route.fulfill({ path: path.join(ROOT, 'index.html') });
+    }
+    if (method === 'GET') {
+      const asset = ASSETS.get(scenario.legacyHtml ? url + '?v=' + BUILD : url);
+      if (asset) return route.fulfill({ path: path.join(ROOT, asset) });
     }
     if (method === 'GET' && url === ORIGIN + '/config.json') {
       const config = scenario.config === undefined ? CONFIG : scenario.config;
@@ -173,8 +191,51 @@ browserCheck('予約APIで本人確認し、再取得とシート同期', {
 });
 
 const v2ConfirmUrl = 'https://v2-booking.test/reservations/confirm';
+const v2Config = { v2ConfirmUrl, v2AllowedHost: 'v2-booking.test' };
+const v2Number = 'SS-20300101-AB2CD3';
+
+browserCheck('既存の予約一覧から別の予約番号を入力し、SS- の案内へ進める', v2Config, async (page, gas, requests) => {
+  await page.locator('#view-list').waitFor({ state: 'visible' });
+  assert.match(await page.locator('.card').textContent(), /SKY-/);
+  const rows = gas.rows('予約管理');
+  const enter = page.getByRole('button', { name: '別の予約番号を入力する' });
+  await enter.click();
+  await page.getByRole('heading', { name: '予約番号で確認する' }).waitFor();
+  await page.locator('#link-id').fill(v2Number);
+  assert.equal(await page.locator('#link-contact').isHidden(), true);
+  await page.locator('#link-form button').click();
+  const link = page.getByRole('link', { name: 'V2 予約確認画面を開く' });
+  await link.waitFor();
+  assert.equal(await link.getAttribute('href'), v2ConfirmUrl);
+  assert.deepEqual(requests.map((request) => request.postDataJSON().action), ['list', 'link']);
+  assert.deepEqual(requests[1].postDataJSON(), {
+    kind: 'liff_api', action: 'link', idToken: ID_TOKEN, reservationId: v2Number
+  });
+  assert.deepEqual(gas.rows('予約管理'), rows);
+  await page.getByRole('button', { name: '‹ 一覧に戻る' }).click();
+  assert.equal(await enter.isVisible(), true);
+  assert.equal(await page.locator('.card').isVisible(), true);
+});
+
+browserCheck('旧 HTML と現行 JS の組み合わせでも起動し、SS- の案内を表示', {
+  ...v2Config, legacyHtml: true, liff: { idToken: EMPTY_USER_TOKEN }
+}, async (page, gas, requests) => {
+  await page.locator('#view-empty').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('#link-contact-field, #link-submit, #v2-guidance').count(), 0);
+  assert.equal(requests[0].postDataJSON().action, 'list');
+  await page.locator('#link-id').fill(UNLINKED_RESERVATION_ID);
+  assert.equal(await page.locator('#link-contact').isEnabled(), true);
+  await page.locator('#link-id').fill(v2Number);
+  assert.equal(await page.locator('#link-contact').isHidden(), true);
+  await page.locator('#link-form button').click();
+  const link = page.getByRole('link', { name: 'V2 予約確認画面を開く' });
+  await link.waitFor();
+  assert.equal(await link.getAttribute('href'), v2ConfirmUrl);
+  assert.equal(requests.length, 2);
+});
+
 for (const [name, config, hasLink] of [
-  ['SS- を承認済みの V2 画面へ案内', { v2ConfirmUrl, v2AllowedHost: 'v2-booking.test' }, true],
+  ['SS- を承認済みの V2 画面へ案内', v2Config, true],
   ['SS- の V2 案内先が未設定なら問い合わせへ案内', {}, false],
   ['SS- の V2 案内先が許可ホストと異なる場合も問い合わせへ案内', { v2ConfirmUrl, v2AllowedHost: 'other.test' }, false]
 ]) {
