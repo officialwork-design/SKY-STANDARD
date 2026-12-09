@@ -267,6 +267,9 @@ function deliver_(sendId, row, n, retryCount, firstAttempt) {
       if (n.groupTest && e instanceof LineApiError && e.status === 409) {
         result = SEND_RESULT.CONFIRMATION_PENDING;
         error = 'LINE_CONFLICT_UNVERIFIED';
+      } else if (n.groupTest && groupLineQuotaExceeded_(e)) {
+        result = SEND_RESULT.FAILED;
+        error = 'LINE_QUOTA';
       }
       if (common && e instanceof LineApiError) retryAfterMs = e.retryAfterMs;
       logError_('notify.push_failed', e, { sendId: sendId, type: n.type });

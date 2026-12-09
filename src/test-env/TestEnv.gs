@@ -67,7 +67,10 @@ function testOut_(title, lines) {
 
 function runGroupNotificationTest() {
   assertAdmin_();
-  testGuard_({ needSheet: true, needLine: true });
+  var info = testGuard_({ needSheet: true, needLine: true });
+  if (!info || typeof info.basicId !== 'string' || !info.basicId.trim()) {
+    throw new Error('テスト用 LINE チャネルのアカウント ID を確認できません。');
+  }
   return runGroupNotificationTest_();
 }
 

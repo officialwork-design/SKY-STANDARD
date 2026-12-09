@@ -667,11 +667,15 @@ SKY-STANDARD/
 
 ### 運営 LINE グループ通知
 
-本番の `GROUP_NOTIFICATION_LIVE` は未設定または `OFF` で運用する。BACK の運営向け配信行が GAS を呼び出すときの署名、地域・会社・イベント別のルート、既存イベントと起票追加が必要なイベントは [通知契約](docs/notification-dedup-contract.md#運営-line-グループ向け-gas-アダプター) を参照。試行履歴は BACK の配信台帳で確認する。
+本番の `GROUP_NOTIFICATION_LIVE` は未設定または `OFF` で運用する。GAS 経由に切り替える場合の署名、宛先の設定、BACK 側に残る作業は [通知契約](docs/notification-dedup-contract.md#運営-line-グループ向け-gas-アダプター) を参照。業務通知の試行履歴は BACK の配信台帳で確認する。
 
 **テストグループへの送信**
 
-1. `npm run test-env:build` を実行し、[既存のテスト環境手順](docs/test-env.md) に沿ってテスト用 GAS に反映する。テスト用スプレッドシートを用意し、テスト用 LINE 公式アカウントをテストグループに招待する。
-2. テスト用 GAS の Script Properties に、テストチャネルの `LINE_CHANNEL_ACCESS_TOKEN`、既存の `SPREADSHEET_ID` と `ADMIN_USERS`、`GROUP_NOTIFICATION_TEST=ON`、`GROUP_NOTIFICATION_TEST_GROUP_ID`、`GROUP_NOTIFICATION_TEST_RUN_ID`（例 `smoke-01`）を設定する。`GROUP_NOTIFICATION_LIVE` は未設定または `OFF` のままにする。
-3. GAS エディタで `runGroupNotificationTest` を実行し、グループで「【テスト】【新規予約受付】」の受信、送信ログで「成功」を確認する。同一実行 ID の再実行では1通のまま。別のテストを送るときだけ実行 ID を変更する。
-4. 一時エラーは送信ログの「次回試行日時」以降に既存の再送トリガーまたは管理メニューから再送する。「確認待ち」の場合はテストグループの受信状況を確認する。
+この試験に使うのは専用 GAS のスクリプト ID と、そのプロジェクトの Script Properties。GAS ウェブアプリのデプロイ ID、LIFF アプリのエンドポイント、BACK 連携用の署名シークレットはこの試験では使わない。
+
+1. `npm run test-env:build` を実行し、`build/test-env/all-in-one.gs` とテスト用マニフェストを専用 GAS のエディタに反映する。対象は Apps Script の「プロジェクトの設定」にあるスクリプト ID で照合する。この試験はエディタ実行だけで完結する。
+2. 専用スプレッドシートを作成して空の「送信ログ」タブを用意する。URL の `/spreadsheets/d/` に続くスプレッドシート ID を専用 GAS の `SPREADSHEET_ID` に、実行者の Google アカウントを `ADMIN_USERS` に設定する。
+3. 専用 LINE 公式アカウントのグループ参加を許可し、専用グループに招待する。テストチャネルの「Messaging API設定」で発行・管理しているアクセストークンを専用 GAS の `LINE_CHANNEL_ACCESS_TOKEN` に設定する。専用チャネルの署名検証済み Webhook でグループ参加イベントの `source.groupId` を確認し、`GROUP_NOTIFICATION_TEST_GROUP_ID` に設定する。
+4. `GROUP_NOTIFICATION_TEST=ON` と `GROUP_NOTIFICATION_TEST_RUN_ID`（例 `smoke-01`）を設定する。`GROUP_NOTIFICATION_LIVE` は未設定または `OFF` にする。テスト送信専用の GAS では `GROUP_NOTIFICATION_ROUTES` も空欄でよい。
+5. GAS エディタで `runGroupNotificationTest` を実行し、「【テスト】【新規予約受付】」の受信と、送信ログの「成功」「イベントID」「送信ID」を確認する。同じ実行 ID でもう一度実行し、`duplicate: true`、同じ送信 ID、グループの受信と送信ログが各1件であることを確認する。別の試験を送るときは実行 ID を変更する。
+6. 一時エラーは送信ログの「次回試行日時」以降に専用環境の再送トリガーまたは管理メニューから再送できる。初回を含め最大6試行で、初回から23時間以内に限定される。「確認待ち」の場合はテストグループの受信状況を確認する。

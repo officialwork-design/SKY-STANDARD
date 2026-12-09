@@ -6,11 +6,15 @@ var GROUP_NOTIFICATION_TYPES = {
   REQUEST_RECEIVED: ['新規予約受付', '承認待ち'],
   REQUEST_APPROVED: ['予約確定', '予約確定'],
   REQUEST_REJECTED: ['予約否認', '否認確定'],
+  REQUEST_EXPIRED: ['予約申請失効', '受付期限切れ'],
   RESERVATION_CHANGE_REQUESTED: ['予約変更申請', '変更申請確認待ち'],
   RESERVATION_CHANGED: ['予約変更確定', '変更確定'],
-  RESERVATION_CANCELLATION_REQUESTED: ['キャンセル申請', 'キャンセル申請確認待ち'],
+  ADDITIONAL_PAYMENT_REQUESTED: ['追加決済依頼', '追加決済待ち'],
+  ADDITIONAL_PAYMENT_COMPLETED: ['追加決済完了', '追加決済完了'],
+  RESERVATION_CANCEL_REQUESTED: ['キャンセル申請', 'キャンセル申請確認待ち'],
   RESERVATION_CANCELLED: ['キャンセル確定', 'キャンセル確定'],
   REFUND_COMPLETED: ['返金完了', '返金完了'],
+  PAYMENT_FAILED: ['決済失敗', '決済失敗'],
   PAYMENT_REVIEW_REQUIRED: ['決済状態不明', '決済の照合が必要'],
   FLIGHT_REMINDER: ['搭乗前日', '搭乗予定'],
   FLIGHT_CANCELLED: ['天候・運航中止', '運航中止確定']
@@ -19,7 +23,7 @@ var GROUP_LINE_ID_PATTERN = /^C[a-fA-F0-9]{32}$/;
 var GROUP_ROUTE_KEY_PATTERN = /^[a-zA-Z0-9_-]{1,100}$/;
 var GROUP_RETRY_KEY_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 var GROUP_CUID_PATTERN = /^c[a-z0-9]{24}$/;
-var GROUP_RENDER_VERSION = 'group-notification-v1';
+var GROUP_RENDER_VERSION = 'group-notification-v2';
 
 function groupRecord_(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -33,6 +37,7 @@ function groupIsoDate_(value) {
 function validGroupNotification_(p) {
   if (!groupRecord_(p) || p.payloadVersion !== 1 || p.channel !== 'LINE' || p.audience !== 'OPERATIONS' ||
       typeof p.type !== 'string' || !Object.prototype.hasOwnProperty.call(GROUP_NOTIFICATION_TYPES, p.type) ||
+      typeof p.eventId !== 'string' || !GROUP_CUID_PATTERN.test(p.eventId) ||
       typeof p.reservationId !== 'string' || !GROUP_CUID_PATTERN.test(p.reservationId) ||
       !groupIsoDate_(p.occurredAt) || typeof p.eventKey !== 'string' ||
       typeof p.recipientKey !== 'string' || !GROUP_ROUTE_KEY_PATTERN.test(p.recipientKey) ||
@@ -107,7 +112,11 @@ function groupFlightDisplay_(date) {
 
 function groupReservationFields_(snapshot) {
   var flight = groupIsoDate_(snapshot.flightAt) ? groupFlightDisplay_(snapshot.flightAt) : {};
-  var options = Array.isArray(snapshot.options) ? snapshot.options.map(groupDisplayText_).filter(Boolean).join('、') : '';
+  var options = Array.isArray(snapshot.options) ? snapshot.options.map(function (option) {
+    var name = groupDisplayText_(groupRecord_(option) ? option.name : option);
+    return name && groupRecord_(option) && Number.isSafeInteger(option.quantity) && option.quantity > 1
+      ? name + ' × ' + option.quantity : name;
+  }).filter(Boolean).join('、') : '';
   if (options.length > 900) options = options.slice(0, 900) + '…';
   return [
     ['地域', groupDisplayText_(snapshot.region)],
@@ -131,9 +140,12 @@ function renderGroupNotification_(p, adminBase, test) {
       var fields = groupReservationFields_(s[key]);
       if (fields.length) lines = lines.concat(['', key === 'before' ? '変更前' : '変更後'], fields);
     });
-    if (p.type === 'RESERVATION_CHANGED' && groupAmount_(s.additionalPayment) && /[1-9]/.test(s.additionalPayment)) {
-      lines.push('追加決済完了：' + s.additionalPayment.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
+    if (p.type === 'RESERVATION_CHANGED' && groupAmount_(s.paymentAmount) && /[1-9]/.test(s.paymentAmount)) {
+      lines.push('追加決済完了：' + s.paymentAmount.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
     }
+  }
+  if ((p.type === 'ADDITIONAL_PAYMENT_REQUESTED' || p.type === 'ADDITIONAL_PAYMENT_COMPLETED') && groupAmount_(s.paymentAmount)) {
+    lines.push('追加決済額：' + s.paymentAmount.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
   }
   if (p.type === 'REFUND_COMPLETED') {
     if (groupAmount_(s.refund)) lines.push('返金額：' + s.refund.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
@@ -174,17 +186,23 @@ function handleGroupNotification_(req) {
     return { outcome: 'ACCEPTED', httpStatus: sent.status, requestId: sent.requestId, acceptedId: sent.acceptedId };
   } catch (e) {
     if (!(e instanceof LineApiError)) return { outcome: 'RETRY', error: 'GROUP_TRANSPORT_ERROR' };
-    var meta = { httpStatus: e.status, requestId: e.requestId || null };
+    var meta = { requestId: e.requestId || null };
+    if (e.status) meta.httpStatus = e.status;
     if (e.status === 409) return Object.assign(meta, { outcome: 'UNKNOWN', error: 'LINE_CONFLICT_UNVERIFIED' });
-    if (e.status === 429 && /monthly|quota|target limit|message limit/i.test(e.body)) {
+    if (groupLineQuotaExceeded_(e)) {
       return Object.assign(meta, { outcome: 'FAILED', error: 'LINE_QUOTA' });
     }
-    return Object.assign(meta, {
+    Object.assign(meta, {
       outcome: e.retryable ? 'RETRY' : 'FAILED',
-      error: e.network ? 'LINE_NETWORK_ERROR' : 'LINE_HTTP_' + e.status,
-      delayMs: e.retryAfterMs
+      error: e.network ? 'LINE_NETWORK_ERROR' : e.status === 429 ? 'LINE_RATE_LIMIT' : 'LINE_HTTP_' + e.status
     });
+    if (e.retryAfterMs != null) meta.delayMs = e.retryAfterMs;
+    return meta;
   }
+}
+
+function groupLineQuotaExceeded_(error) {
+  return error instanceof LineApiError && error.status === 429 && /monthly|quota|target limit|message limit/i.test(error.body);
 }
 
 /** テスト専用 GAS のエディタから、管理者が合成予約を専用グループに送る。 */
@@ -201,8 +219,10 @@ function runGroupNotificationTest_() {
     safeSnapshot: { number: 'TEST-000001', plan: 'テスト周遊', region: '東京',
       flightAt: '2030-01-01T09:00:00.000Z', passengers: 2, total: '98000', options: ['テストオプション'] }
   };
+  var eventId = 'group-notification-test:' + runId;
   var result = queueAndSend_({
-    eventKey: 'group-notification-test:' + runId,
+    eventKey: eventId,
+    eventId: eventId,
     type: event.type,
     reservationId: event.reservationId,
     userId: groupId,

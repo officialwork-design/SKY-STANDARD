@@ -9,6 +9,7 @@ const { createGasEnv } = require('./helpers/gas-env');
 const group = 'C' + '1'.repeat(32);
 const testGroup = 'C' + '2'.repeat(32);
 const id = 'c' + 'a'.repeat(24);
+const eventId = 'c' + 'b'.repeat(24);
 const adminBase = 'https://admin.example.com/admin/reservations';
 const key = crypto.randomUUID();
 const secret = 'mock-secret';
@@ -26,12 +27,16 @@ function setup(types = ['REQUEST_RECEIVED']) {
     }
   });
   env.ctx.SpreadsheetApp.flush = () => {};
+  const routeHash = crypto.createHash('sha256').update(JSON.stringify(['group-notification-v2', group, adminBase])).digest();
+  routeHash[6] = (routeHash[6] & 0x0f) | 0x40;
+  routeHash[8] = (routeHash[8] & 0x3f) | 0x80;
+  const routeVersion = routeHash.subarray(0, 16).toString('hex').replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
   const payload = {
     payloadVersion: 1, channel: 'LINE', audience: 'OPERATIONS', type: 'REQUEST_RECEIVED',
-    reservationId: id, eventKey: id + ':REQUEST_RECEIVED', occurredAt: new Date().toISOString(),
-    recipientKey: 'tokyo-a', routeVersion: env.ctx.groupNotificationRouteVersion_(group, adminBase), retryKey: key,
+    reservationId: id, eventId, eventKey: id + ':REQUEST_RECEIVED', occurredAt: new Date().toISOString(),
+    recipientKey: 'tokyo-a', routeVersion, retryKey: key,
     safeSnapshot: { number: 'SS-20300101-AB2CD3', flightAt: '2030-01-01T09:00:00.000Z', passengers: 2, total: '98000',
-      regionId: 'tokyo', region: '東京', operatorId: 'operator-a', plan: '東京夜景周遊', options: ['花束'],
+      regionId: 'tokyo', region: '東京', operatorId: 'operator-a', plan: '東京夜景周遊', options: [{ name: '花束', quantity: 2 }],
       customer: { name: 'PRIVATE NAME', email: 'private@example.com' }, managementReason: 'PRIVATE REASON' }
   };
   function request(data = payload) {
@@ -52,6 +57,8 @@ test('group webhook is disabled by default and permits only signed, scoped opera
   assert.equal(env.doPost(request({ ...payload, type: 'constructor' })).error, 'GROUP_EVENT_INVALID');
   assert.equal(env.doPost(request({ ...payload, reservationId: payload.safeSnapshot.number })).error, 'GROUP_EVENT_INVALID');
   assert.equal(env.doPost(request({ ...payload, eventKey: 'wrong:' + payload.type })).error, 'GROUP_EVENT_INVALID');
+  assert.equal(env.doPost(request({ ...payload, eventId: undefined })).error, 'GROUP_EVENT_INVALID');
+  assert.equal(env.doPost(request({ ...payload, routeVersion: crypto.randomUUID() })).error, 'GROUP_ROUTE_UNAVAILABLE');
   assert.equal(env.doPost(request({ ...payload, type: 'REQUEST_APPROVED', eventKey: id + ':REQUEST_APPROVED' })).error, 'GROUP_ROUTE_UNAVAILABLE');
   assert.equal(env.doPost(request({ ...payload, safeSnapshot: { ...payload.safeSnapshot, operatorId: 'operator-b' } })).error, 'GROUP_ROUTE_UNAVAILABLE');
   env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'tokyo-a': { ...route, groupId: testGroup } });
@@ -89,32 +96,37 @@ test('BACK retry preserves the group, payload and retry UUID; only 409 with acce
   assert.equal(retry.params.headers['X-Line-Retry-Key'], key);
   const body = first.json.messages[0].text;
   for (const line of ['【新規予約受付】', payload.safeSnapshot.number, '地域：東京', '搭乗日：2030年01月01日',
-    '搭乗時間：18:00', '人数：2名', '合計金額：98,000円', 'オプション：花束', '状態：承認待ち', adminBase + '/' + id]) {
+    '搭乗時間：18:00', '人数：2名', '合計金額：98,000円', 'オプション：花束 × 2', '状態：承認待ち', adminBase + '/' + id]) {
     assert.ok(body.includes(line), line);
   }
   assert.doesNotMatch(body, /PRIVATE|private@example/);
   assert.equal(env.rows('送信ログ').length, 0);
 });
 
-test('every operation title is rendered; numbers remain unchanged and committed payment/refund are combined as agreed', () => {
-  const types = ['REQUEST_RECEIVED', 'REQUEST_APPROVED', 'REQUEST_REJECTED', 'RESERVATION_CHANGE_REQUESTED',
-    'RESERVATION_CHANGED', 'RESERVATION_CANCELLATION_REQUESTED', 'RESERVATION_CANCELLED', 'REFUND_COMPLETED',
-    'PAYMENT_REVIEW_REQUIRED', 'FLIGHT_REMINDER', 'FLIGHT_CANCELLED'];
-  const titles = ['新規予約受付', '予約確定', '予約否認', '予約変更申請', '予約変更確定', 'キャンセル申請',
-    'キャンセル確定', '返金完了', '決済状態不明', '搭乗前日', '天候・運航中止'];
+test('BACK operation types render their own titles and approved snapshot fields', () => {
+  const types = ['REQUEST_RECEIVED', 'REQUEST_APPROVED', 'REQUEST_REJECTED', 'REQUEST_EXPIRED', 'RESERVATION_CHANGE_REQUESTED',
+    'RESERVATION_CHANGED', 'ADDITIONAL_PAYMENT_REQUESTED', 'ADDITIONAL_PAYMENT_COMPLETED',
+    'RESERVATION_CANCEL_REQUESTED', 'RESERVATION_CANCELLED', 'REFUND_COMPLETED',
+    'PAYMENT_FAILED', 'PAYMENT_REVIEW_REQUIRED', 'FLIGHT_REMINDER', 'FLIGHT_CANCELLED'];
+  const titles = ['新規予約受付', '予約確定', '予約否認', '予約申請失効', '予約変更申請', '予約変更確定',
+    '追加決済依頼', '追加決済完了', 'キャンセル申請', 'キャンセル確定', '返金完了', '決済失敗',
+    '決済状態不明', '搭乗前日', '天候・運航中止'];
   const { env, payload, request } = setup(types);
   env.props.GROUP_NOTIFICATION_LIVE = 'ON';
   types.forEach((type, i) => {
     const number = ['SKY-20300101-AA1234', 'TEST-001', 'SS-20300101-AB2CD3'][i % 3];
     const snapshot = { ...payload.safeSnapshot, number, before: { passengers: 1, total: '85000', email: 'private@example.com' },
-      after: { passengers: 2, total: '98000' }, additionalPayment: '13000', refund: '98000', cancelled: true };
-    const result = env.doPost(request({ ...payload, type, eventKey: id + ':' + type + ':revision-1', safeSnapshot: snapshot }));
+      after: { passengers: 2, total: '98000' }, paymentAmount: '13000', refund: '98000', cancelled: true,
+      paymentToken: 'private-payment-token' };
+    const result = env.doPost(request({ ...payload, eventId: 'c' + String(i).padStart(24, '0'),
+      type, eventKey: id + ':' + type + ':revision-1', safeSnapshot: snapshot, retryKey: crypto.randomUUID() }));
     assert.equal(result.outcome, 'ACCEPTED');
     const body = env.linePosts('/message/push').at(-1).json.messages[0].text;
     assert.ok(body.startsWith('【' + titles[i] + '】'));
     assert.ok(body.includes('予約番号：' + number));
-    assert.doesNotMatch(body, /private@example/);
+    assert.doesNotMatch(body, /private@example|private-payment-token/);
     assert.equal(body.includes('追加決済完了：13,000円'), type === 'RESERVATION_CHANGED');
+    assert.equal(body.includes('追加決済額：13,000円'), type.startsWith('ADDITIONAL_PAYMENT_'));
     if (type === 'RESERVATION_CHANGED') assert.match(body, /変更前\n人数：1名[\s\S]*変更後\n人数：2名/);
     if (type === 'REFUND_COMPLETED') assert.match(body, /返金額：98,000円\n予約もキャンセルされました/);
   });
@@ -131,10 +143,13 @@ test('successful test sends once per run ID and only to the isolated group', () 
   env.setUser('owner@example.com');
   env.setFetch(() => ({ code: 200, body: { basicId: '@686mdyho' } }));
   assert.throws(() => env.ctx.runGroupNotificationTest());
+  env.setFetch(() => ({ code: 200, body: {} }));
+  assert.throws(() => env.ctx.runGroupNotificationTest());
   env.setFetch(() => ({ code: 200, body: { basicId: '@test' } }));
   assert.equal(env.ctx.runGroupNotificationTest().result, '成功');
   assert.equal(env.ctx.runGroupNotificationTest().duplicate, true);
   assert.equal(env.rows('送信ログ').length, 1);
+  assert.equal(env.rows('送信ログ')[0]['イベントID'], 'group-notification-test:test-run-1');
   const [sent] = env.linePosts('/message/push');
   assert.equal(sent.json.to, testGroup);
   assert.match(sent.json.messages[0].text, /^【テスト】.*\n\n予約番号：TEST-000001/);
@@ -183,4 +198,49 @@ test('test retry stops when the channel token changes', () => {
   assert.equal(env.ctx.retryFailedSends_().processed, 1);
   assert.equal(env.rows('送信ログ')[0]['結果'], '対象なし');
   assert.equal(env.linePosts('/message/push').length, 1);
+});
+
+test('test history stops after six attempts and uses one LINE retry key', () => {
+  const { env } = setup();
+  env.props.GROUP_NOTIFICATION_TEST = 'ON';
+  env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
+  env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-cap';
+  const start = Date.now();
+  let now = start;
+  env.ctx.Date = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
+  env.setFetch((url) => url.endsWith('/bot/info')
+    ? { code: 200, body: { basicId: '@test' } }
+    : { code: 503, body: '{}', headers: { 'Retry-After': '90' } });
+  assert.equal(env.ctx.runGroupNotificationTest().result, '失敗(再試行待ち)');
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    now = Date.parse(env.rows('送信ログ')[0]['次回試行日時']);
+    assert.equal(env.ctx.retryFailedSends_().processed, 1);
+  }
+  const [row] = env.rows('送信ログ');
+  assert.equal(row['結果'], '確認待ち');
+  assert.equal(row['再試行回数'], 5);
+  assert.equal(row['次回試行日時'], '');
+  now += 24 * 60 * 60 * 1000;
+  assert.equal(env.ctx.retryFailedSends_().processed, 0);
+  assert.equal(env.ctx.runGroupNotificationTest().duplicate, true);
+  const pushes = env.linePosts('/message/push');
+  assert.equal(pushes.length, 6);
+  assert.equal(new Set(pushes.map((push) => push.params.headers['X-Line-Retry-Key'])).size, 1);
+});
+
+test('group adapter distinguishes a transient rate limit from monthly quota', () => {
+  const { env, request } = setup();
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  env.setFetch(() => ({ code: 429, body: '{}', headers: { 'Retry-After': '120' } }));
+  const transient = env.doPost(request());
+  assert.equal(transient.outcome, 'RETRY');
+  assert.equal(transient.error, 'LINE_RATE_LIMIT');
+  assert.equal(transient.delayMs, 120000);
+  env.setFetch(() => ({ code: 429, body: '{"message":"You have reached your monthly limit."}' }));
+  const quota = env.doPost(request());
+  assert.equal(quota.outcome, 'FAILED');
+  assert.equal(quota.error, 'LINE_QUOTA');
 });
