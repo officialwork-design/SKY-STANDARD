@@ -58,7 +58,9 @@ test('group webhook is disabled by default and permits only signed, scoped opera
   assert.equal(env.doPost(request({ ...payload, reservationId: payload.safeSnapshot.number })).error, 'GROUP_EVENT_INVALID');
   assert.equal(env.doPost(request({ ...payload, eventKey: 'wrong:' + payload.type })).error, 'GROUP_EVENT_INVALID');
   assert.equal(env.doPost(request({ ...payload, eventId: undefined })).error, 'GROUP_EVENT_INVALID');
+  assert.equal(env.doPost(request({ ...payload, eventId: crypto.randomUUID() })).error, 'GROUP_EVENT_INVALID');
   assert.equal(env.doPost(request({ ...payload, routeVersion: crypto.randomUUID() })).error, 'GROUP_ROUTE_UNAVAILABLE');
+  assert.equal(env.doPost(request({ ...payload, recipientKey: 'tokyo-b' })).error, 'GROUP_ROUTE_UNAVAILABLE');
   assert.equal(env.doPost(request({ ...payload, type: 'REQUEST_APPROVED', eventKey: id + ':REQUEST_APPROVED' })).error, 'GROUP_ROUTE_UNAVAILABLE');
   assert.equal(env.doPost(request({ ...payload, safeSnapshot: { ...payload.safeSnapshot, operatorId: 'operator-b' } })).error, 'GROUP_ROUTE_UNAVAILABLE');
   env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'tokyo-a': { ...route, groupId: testGroup } });
@@ -86,8 +88,11 @@ test('BACK retry preserves the group, payload and retry UUID; only 409 with acce
   accepted.add(key); // LINE already accepted this UUID while the caller was awaiting a response.
   const repeated = env.doPost(request());
   assert.equal(repeated.outcome, 'ACCEPTED');
+  assert.equal(repeated.httpStatus, 409);
   assert.equal(repeated.acceptedId, 'request-accepted');
-  assert.equal(env.doPost(request({ ...payload, retryKey: crypto.randomUUID() })).outcome, 'UNKNOWN');
+  const unverified = env.doPost(request({ ...payload, retryKey: crypto.randomUUID() }));
+  assert.equal(unverified.outcome, 'UNKNOWN');
+  assert.equal(unverified.httpStatus, 409);
 
   const [first, retry] = env.linePosts('/message/push');
   assert.deepEqual(first.json, retry.json);
@@ -155,6 +160,68 @@ test('successful test sends once per run ID and only to the isolated group', () 
   assert.match(sent.json.messages[0].text, /^【テスト】.*\n\n予約番号：TEST-000001/);
   assert.equal(env.linePosts('/message/push').length, 1);
 });
+
+const combinedCases = [
+  { type: 'FLIGHT_REMINDER', title: '搭乗前日', fields: {}, lines: ['状態：搭乗予定'] },
+  { type: 'RESERVATION_CHANGE_REQUESTED', title: '予約変更申請', fields: { paymentAmount: '13000' },
+    lines: ['追加決済依頼：13,000円', '状態：変更申請確認待ち'] },
+  { type: 'RESERVATION_CANCELLED', title: 'キャンセル確定', fields: { refund: '98000', refundType: '全額' },
+    lines: ['全額返金額：98,000円', '状態：キャンセル確定'] },
+  { type: 'FLIGHT_CANCELLED', title: '天候・運航中止', fields: { refund: '40000', refundType: '一部' },
+    lines: ['一部返金額：40,000円', '状態：運航中止確定'] }
+];
+
+for (const { type, title, fields, lines } of combinedCases) {
+  test(`${type} sends one message through runGroupNotificationTest and the signed adapter`, () => {
+    const { env, payload, request } = setup([type]);
+    env.props.GROUP_NOTIFICATION_TEST = 'ON';
+    env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
+    env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-' + type;
+    env.props.GROUP_NOTIFICATION_TEST_EVENT_TYPE = type;
+    env.setFetch((url) => url.endsWith('/bot/info')
+      ? { code: 200, body: { basicId: '@test' } }
+      : { code: 200, body: '{}' });
+
+    assert.equal(env.ctx.runGroupNotificationTest().result, '成功');
+    assert.equal(env.ctx.runGroupNotificationTest().duplicate, true);
+    const [testSend] = env.linePosts('/message/push');
+    assert.equal(env.linePosts('/message/push').length, 1);
+    assert.equal(testSend.json.to, testGroup);
+    assert.equal(testSend.json.messages.length, 1);
+    const testText = testSend.json.messages[0].text.split('\n');
+    assert.equal(testText[0], `【テスト】【${title}】`);
+    for (const line of lines) assert.ok(testText.includes(line), line);
+
+    const [row] = env.rows('送信ログ');
+    const event = { ...payload, type, eventKey: `${id}:${type}:2030-01-01`,
+      safeSnapshot: { ...payload.safeSnapshot, ...fields } };
+    env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+    if (type === 'FLIGHT_REMINDER') {
+      assert.match(row['イベントID'], /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i);
+      event.eventId = row['イベントID'];
+      assert.equal(env.doPost(request({ ...event, eventId: 'not-a-uuid' })).error, 'GROUP_EVENT_INVALID');
+      assert.equal(env.doPost(request({ ...event, retryKey: id })).error, 'GROUP_EVENT_INVALID');
+    }
+
+    assert.equal(env.doPost(request(event)).outcome, 'ACCEPTED');
+    const pushes = env.linePosts('/message/push');
+    assert.equal(pushes.length, 2);
+    const liveSend = pushes[1];
+    assert.equal(liveSend.json.to, group);
+    assert.equal(liveSend.json.messages.length, 1);
+    assert.equal(liveSend.params.headers['X-Line-Retry-Key'], key);
+    const liveText = liveSend.json.messages[0].text.split('\n');
+    assert.equal(liveText[0], `【${title}】`);
+    for (const line of lines) assert.ok(liveText.includes(line), line);
+
+    if (type === 'FLIGHT_REMINDER') return;
+    const amountFields = type === 'RESERVATION_CHANGE_REQUESTED' ? { paymentAmount: '0' } : { refund: null, refundType: fields.refundType };
+    assert.equal(env.doPost(request({ ...event, retryKey: crypto.randomUUID(),
+      safeSnapshot: { ...payload.safeSnapshot, ...amountFields } })).outcome, 'ACCEPTED');
+    const withoutAmount = env.linePosts('/message/push').at(-1).json.messages[0].text;
+    assert.doesNotMatch(withoutAmount, /追加決済依頼：|返金額：/);
+  });
+}
 
 test('test ledger obeys Retry-After and retries with the same body and key without contacting production groups', () => {
   const { env } = setup();

@@ -679,3 +679,5 @@ SKY-STANDARD/
 4. `GROUP_NOTIFICATION_TEST=ON` と `GROUP_NOTIFICATION_TEST_RUN_ID`（例 `smoke-01`）を設定する。`GROUP_NOTIFICATION_LIVE` は未設定または `OFF` にする。テスト送信専用の GAS では `GROUP_NOTIFICATION_ROUTES` も空欄でよい。
 5. GAS エディタで `runGroupNotificationTest` を実行し、「【テスト】【新規予約受付】」の受信と、送信ログの「成功」「イベントID」「送信ID」を確認する。同じ実行 ID でもう一度実行し、`duplicate: true`、同じ送信 ID、グループの受信と送信ログが各1件であることを確認する。別の試験を送るときは実行 ID を変更する。
 6. 一時エラーは送信ログの「次回試行日時」以降に専用環境の再送トリガーまたは管理メニューから再送できる。初回を含め最大6試行で、初回から23時間以内に限定される。「確認待ち」の場合はテストグループの受信状況を確認する。
+
+`GROUP_NOTIFICATION_TEST_EVENT_TYPE` で `FLIGHT_REMINDER`（UUID のイベント ID）、`RESERVATION_CHANGE_REQUESTED`（追加決済依頼額）、`RESERVATION_CANCELLED`（全額返金）、`FLIGHT_CANCELLED`（一部返金）を選べる。未設定時は `REQUEST_RECEIVED`。種別を切り替えるときは実行 ID も変更する。ローカルでの検証は `node --test tests/group-notification.test.js` で実行できる。

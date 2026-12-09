@@ -21,7 +21,7 @@ var GROUP_NOTIFICATION_TYPES = {
 };
 var GROUP_LINE_ID_PATTERN = /^C[a-fA-F0-9]{32}$/;
 var GROUP_ROUTE_KEY_PATTERN = /^[a-zA-Z0-9_-]{1,100}$/;
-var GROUP_RETRY_KEY_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+var GROUP_UUID_V4_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 var GROUP_CUID_PATTERN = /^c[a-z0-9]{24}$/;
 var GROUP_RENDER_VERSION = 'group-notification-v2';
 
@@ -37,12 +37,13 @@ function groupIsoDate_(value) {
 function validGroupNotification_(p) {
   if (!groupRecord_(p) || p.payloadVersion !== 1 || p.channel !== 'LINE' || p.audience !== 'OPERATIONS' ||
       typeof p.type !== 'string' || !Object.prototype.hasOwnProperty.call(GROUP_NOTIFICATION_TYPES, p.type) ||
-      typeof p.eventId !== 'string' || !GROUP_CUID_PATTERN.test(p.eventId) ||
+      typeof p.eventId !== 'string' || !(GROUP_CUID_PATTERN.test(p.eventId) ||
+        (p.type === 'FLIGHT_REMINDER' && GROUP_UUID_V4_PATTERN.test(p.eventId))) ||
       typeof p.reservationId !== 'string' || !GROUP_CUID_PATTERN.test(p.reservationId) ||
       !groupIsoDate_(p.occurredAt) || typeof p.eventKey !== 'string' ||
       typeof p.recipientKey !== 'string' || !GROUP_ROUTE_KEY_PATTERN.test(p.recipientKey) ||
-      typeof p.routeVersion !== 'string' || !GROUP_RETRY_KEY_PATTERN.test(p.routeVersion) ||
-      typeof p.retryKey !== 'string' || !GROUP_RETRY_KEY_PATTERN.test(p.retryKey)) return false;
+      typeof p.routeVersion !== 'string' || !GROUP_UUID_V4_PATTERN.test(p.routeVersion) ||
+      typeof p.retryKey !== 'string' || !GROUP_UUID_V4_PATTERN.test(p.retryKey)) return false;
   var baseKey = p.reservationId + ':' + p.type;
   if (p.eventKey !== baseKey &&
       !(p.eventKey.indexOf(baseKey + ':') === 0 && /^[a-zA-Z0-9:_-]{1,160}$/.test(p.eventKey.slice(baseKey.length + 1)))) {
@@ -140,8 +141,9 @@ function renderGroupNotification_(p, adminBase, test) {
       var fields = groupReservationFields_(s[key]);
       if (fields.length) lines = lines.concat(['', key === 'before' ? '変更前' : '変更後'], fields);
     });
-    if (p.type === 'RESERVATION_CHANGED' && groupAmount_(s.paymentAmount) && /[1-9]/.test(s.paymentAmount)) {
-      lines.push('追加決済完了：' + s.paymentAmount.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
+    if (groupAmount_(s.paymentAmount) && /[1-9]/.test(s.paymentAmount)) {
+      var paymentLabel = p.type === 'RESERVATION_CHANGE_REQUESTED' ? '追加決済依頼' : '追加決済完了';
+      lines.push(paymentLabel + '：' + s.paymentAmount.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
     }
   }
   if ((p.type === 'ADDITIONAL_PAYMENT_REQUESTED' || p.type === 'ADDITIONAL_PAYMENT_COMPLETED') && groupAmount_(s.paymentAmount)) {
@@ -150,6 +152,10 @@ function renderGroupNotification_(p, adminBase, test) {
   if (p.type === 'REFUND_COMPLETED') {
     if (groupAmount_(s.refund)) lines.push('返金額：' + s.refund.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
     if (s.cancelled === true) lines.push('予約もキャンセルされました。');
+  }
+  if ((p.type === 'RESERVATION_CANCELLED' || p.type === 'FLIGHT_CANCELLED') && groupAmount_(s.refund)) {
+    var refundType = s.refundType === '全額' || s.refundType === '一部' ? s.refundType : '';
+    lines.push(refundType + '返金額：' + s.refund.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
   }
   lines.push('状態：' + labels[1]);
   if (adminBase) lines.push('', '管理画面から予約内容をご確認ください。', adminBase + '/' + p.reservationId);
@@ -209,19 +215,38 @@ function groupLineQuotaExceeded_(error) {
 function runGroupNotificationTest_() {
   var groupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
   var runId = getProp_('GROUP_NOTIFICATION_TEST_RUN_ID');
+  var type = getProp_('GROUP_NOTIFICATION_TEST_EVENT_TYPE') || 'REQUEST_RECEIVED';
   var tokenVersion = groupTestTokenVersion_();
   if (!groupTestTargetAllowed_(groupId, tokenVersion) || !GROUP_ROUTE_KEY_PATTERN.test(runId)) {
     throw new Error('テスト専用 GAS のグループと実行 ID を確認してください。');
   }
   var event = {
-    type: 'REQUEST_RECEIVED',
+    type: type,
     reservationId: 'ctest00000000000000000000',
     safeSnapshot: { number: 'TEST-000001', plan: 'テスト周遊', region: '東京',
       flightAt: '2030-01-01T09:00:00.000Z', passengers: 2, total: '98000', options: ['テストオプション'] }
   };
-  var eventId = 'group-notification-test:' + runId;
+  var eventKey = 'group-notification-test:' + runId;
+  var eventId = eventKey;
+  switch (type) {
+    case 'REQUEST_RECEIVED':
+      break;
+    case 'FLIGHT_REMINDER':
+      eventId = deterministicUuid_(eventKey);
+      break;
+    case 'RESERVATION_CHANGE_REQUESTED':
+      event.safeSnapshot.paymentAmount = '13000';
+      break;
+    case 'RESERVATION_CANCELLED':
+    case 'FLIGHT_CANCELLED':
+      event.safeSnapshot.refund = type === 'RESERVATION_CANCELLED' ? '98000' : '40000';
+      event.safeSnapshot.refundType = type === 'RESERVATION_CANCELLED' ? '全額' : '一部';
+      break;
+    default:
+      throw new Error('テスト通知のイベント種別を確認してください。');
+  }
   var result = queueAndSend_({
-    eventKey: eventId,
+    eventKey: eventKey,
     eventId: eventId,
     type: event.type,
     reservationId: event.reservationId,
