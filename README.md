@@ -47,10 +47,12 @@ URL は設定値として「ID管理」シートで管理します（コード�
 ［予約確認］をタップ（postback a=rsv_start、1対1トークのみ）
   └▶ 予約IDの入力案内（入力待ち 10分。［入力をやめる］／メニュー操作で中断）
       └▶ 予約IDを送信
-          ├ 形式が違う（SKY-YYYYMMDD-XXXXXX 以外）→ 再入力（3回で終了・オペレーター導線）
-          ├ 本人確認方式が未設定（RESERVATION_CHECK_MODE が空欄・OFF＝既定）
+          ├ 形式が違う（SKY-／TEST-／SS- に続く日付8桁と英数字6桁）→ 再入力（3回で終了・オペレーター導線）
+          ├ SS- → V2 予約確認画面の案内（URL と許可ホストが設定済みの場合のみリンク）
+          │    → 未設定・不正の場合はリンクなしで［オペレーターに相談］
+          ├ SKY-／TEST- で本人確認方式が未設定（RESERVATION_CHECK_MODE が空欄・OFF＝既定）
           │    → 検索せず「表示は準備中」＋［オペレーターに相談］（予約IDを添える）
-          └ RESERVATION_CHECK_MODE=LINE_LINKED
+          └ SKY-／TEST- で RESERVATION_CHECK_MODE=LINE_LINKED
                → 「予約管理」シートを予約IDで検索
                   ├ 1行だけ一致 かつ LINEユーザーID＝問い合わせた LINE アカウント → 予約内容を返信（＋予約変更・キャンセル・オペレーター）
                   ├ 該当なし／他人の予約／LINEユーザーID が空欄 → 同じ文面で「確認できませんでした」＋オペレーター（存在の有無を答えない）
@@ -58,7 +60,9 @@ URL は設定値として「ID管理」シートで管理します（コード�
                   └ シートがない・必要な列がない・読み取り失敗 → 「ただいま確認できません」＋オペレーター＋エラーログ
 ```
 
-返信する項目：予約ID／予約日（搭乗日）／予約時間（時間帯）／プラン名／人数／予約ステータス。氏名・電話番号・メール・金額・決済情報は表示しません。予約内容は応答（reply）でだけ送り、プッシュでは送りません。グループ・複数人トークでは予約確認を受け付けません。
+予約番号は `SKY-YYYYMMDD-XXXXXX`、`TEST-YYYYMMDD-XXXXXX`、`SS-YYYYMMDD-XXXXXX` を受け付けます。末尾6文字は `SKY-`・`TEST-` が `0–9`・`A–F`、`SS-` が `A–Z`・`2–9`（`I`・`O` を除く）です。全角・小文字の入力も正規化します。SS- の入力では予約の照会・詳細表示・紐付けをせず、以前の変更・キャンセルボタンや連絡先入力待ちからも同じ案内を返します。
+
+SKY-／TEST- で返信する項目：予約ID／予約日（搭乗日）／予約時間（時間帯）／プラン名／人数／予約ステータス。氏名・電話番号・メール・金額・決済情報は表示しません。予約内容は応答（reply）でだけ送り、プッシュでは送りません。グループ・複数人トークでは予約確認を受け付けません。
 
 予約変更・キャンセルのボタンは GAS では予約を変更・取消しません（担当者・予約サイトの手続きへ案内）。
 
@@ -68,7 +72,7 @@ URL は設定値として「ID管理」シートで管理します（コード�
 
 | 列 | 必須 | 用途 |
 |---|---|---|
-| 予約ID | ○ | 照会キー（`SKY-YYYYMMDD-XXXXXX`。テストデータは `TEST-…`）。**1予約1行**（重複すると表示しない） |
+| 予約ID | ○ | 表示・保存済みの予約番号は維持。LINE トークで照会する番号は `SKY-…` と `TEST-…`。**1予約1行**（重複すると表示しない） |
 | LINEユーザーID | ○ | 本人確認（この LINE アカウントの予約か）。空欄の予約は表示しない |
 | プラン名 | ○ | 表示：プラン名 |
 | 搭乗日 | ○ | 表示：予約日（`yyyy-MM-dd`） |
@@ -81,7 +85,7 @@ URL は設定値として「ID管理」シートで管理します（コード�
 
 参照権限：スプレッドシートは編集者（運営）だけが開ける共有設定にしてください。GAS はデプロイしたユーザーの権限でシートを読み、予約IDだけで予約を返す公開 API はありません。
 
-### 本人確認方式
+### SKY-／TEST- の本人確認方式
 
 | `RESERVATION_CHECK_MODE`（ID管理） | 動作 |
 |---|---|
@@ -101,9 +105,11 @@ URL は設定値として「ID管理」シートで管理します（コード�
 | 〃（自動） | `CURRENT_RICHMENU_ID`／`PREVIOUS_RICHMENU_ID` | 登録したメニュー／切り替え前のメニュー |
 | ID管理 | `BOOKING_SITE_URL`／`FAQ_PAGE_URL` | 上記 |
 | ID管理 | `RICHMENU_IMAGE_FILE_ID` | `140_OGMEvGkWCUvlP3nbyfGUgx1c2hktA` |
-| ID管理 | `RESERVATION_CHECK_MODE` | 空欄（既定）／`LINE_LINKED` |
+| ID管理 | `RESERVATION_CHECK_MODE` | SKY-／TEST- の本人確認。空欄（既定）／`LINE_LINKED` |
+| ID管理 | `V2_RESERVATION_CONFIRM_URL` | SS- の案内先（HTTPS）。画面と URL の承認までは空欄 |
+| スクリプトプロパティ | `V2_RESERVATION_CONFIRM_ALLOWED_HOST` | 案内先に許可するホスト名1件。URL のホストと完全一致した場合のみリンクを表示 |
 
-ID管理の新しいキー（`FAQ_PAGE_URL`・`RESERVATION_CHECK_MODE`）の行は、管理メニュー「シート列・設定行の補完」で空欄のまま追加されます（既存の行は変更しません）。
+ID管理の新しいキー（`FAQ_PAGE_URL`・`RESERVATION_CHECK_MODE`・`V2_RESERVATION_CONFIRM_URL`）の行は、管理メニュー「シート列・設定行の補完」で空欄のまま追加されます（既存の行は変更しません）。
 
 ### 問い合わせ受付と有人対応（変更なし）
 
@@ -119,8 +125,8 @@ clasp deployments                                  # 既存ウェブアプリの
 clasp deploy -i <既存のデプロイID> -d "予約確認シート連携"  # 既存ウェブアプリを新バージョンで更新。URL は変わらない
 ```
 
-1. 管理メニュー「LINE接続チェック」で build を確認（監視機能を含む版は `2026-11-06.2-monitoring`）。
-2. 「シート列・設定行の補完」→ ID管理に `FAQ_PAGE_URL`・`RESERVATION_CHECK_MODE` の行が追加される。
+1. 管理メニュー「LINE接続チェック」で build を確認（Phase 7.4 の予約案内を含む版は `2026-12-08.1-phase74`）。
+2. 「シート列・設定行の補完」→ ID管理に不足している `FAQ_PAGE_URL`・`RESERVATION_CHECK_MODE`・`V2_RESERVATION_CONFIRM_URL` の行が追加される。
 3. `BOOKING_SITE_URL`・`FAQ_PAGE_URL` を入力 →「ID管理の変更を反映」→「リッチメニュー設定確認」。
 4. 承認後に「リッチメニュー登録・更新」。
 5. `RESERVATION_CHECK_MODE` は本人確認の運用が決まるまで空欄のまま。
@@ -607,14 +613,41 @@ clasp deploy -i <既存のデプロイID> -d "文言改善"   # 既存のウェ�
 | 特定の顧客にだけ返信しない | 「問い合わせ管理」の「自動返信有効」が FALSE（「お問い合わせ → 自動返信の状況」で確認） |
 | 誰にも返信しない | 「接続・設定診断」でトークン・Webhook の利用（オン）を確認。「エラーログ」シートを確認 |
 
-## テスト
+## LINE 担当機能の検証と運用
+
+公式LINEの予約確認、問い合わせ・有人対応、リッチメニュー、通知・再送を本体 GAS と管理シートで扱います。Web の予約確認画面は LIFF を使います。外部サービスは LINE Messaging API、LINE Login／LIFF、Google Apps Script、Google スプレッドシートです。署名検証リレーを使う構成ではリレー実行環境も必要です。
+
+- Script Properties は `LINE_CHANNEL_ACCESS_TOKEN`、`SPREADSHEET_ID`、`ADMIN_USERS`、`ADMIN_EMAIL`、`RESERVATION_WEBHOOK_SECRET` などを使用します。[スクリプトプロパティ一覧](#4-スクリプトプロパティ一覧本体gas)
+- 設定・運用で使う主なシートは「ID管理」「予約管理」「問い合わせ管理」「通知テンプレート」「送信ログ」「エラーログ」です。
+
+### ローカル検証
 
 ```bash
-npm test          # モックテスト（GAS ロジック・Webhook・管理メニュー・リレー・構文）
-npm run test:e2e  # 予約確認画面のブラウザ確認（Playwright・LIFF/API はモック）
+node --test tests/notification-dedup.mock.test.js
+npm test
+npm run test:e2e
 ```
 
-モックテストは、実際の LINE・Google 環境での動作を保証しません。
+`liff-booking-mock` は、ローカルに `src/web/booking/config.json` がない場合に `config.example.json` からコピーし、テスト用の `liffId` と `apiUrl` を設定して実行します。[LIFF モックの設定手順](docs/mock-environment.md)
+
+```bash
+node tests/e2e/liff-booking-mock.check.js
+node --test --test-name-pattern='^GAS ' tests/e2e/liff-booking-mock.check.js
+```
+
+`npm test` の HTTP リレーで `listen EPERM` が出た場合は、ローカル待受を許可した環境で該当ケースを再実行します。Chromium が起動権限エラーで停止した場合は、ブラウザ起動が可能な環境で LIFF のブラウザ検証を再実行します。
+
+### Phase 7.4 の V2 予約確認と通知
+
+- 運航側と本人確認・同意済みの LINE 連携顧客に、予約変更・キャンセル・返金を確定コミット後に通知する。便区分は今回定義しない。差額の追加決済は変更通知に含める。キャンセルと返金が同時確定した場合は宛先ごとに1通、部分返金は確定した `Refund.id` ごとに1通。通知文面は BACK の `src/lib/notifications/templates.ts` を正本とする。
+- SS- の案内先とする顧客向け V2 予約確認画面は未実装。`/booking/line-link` は連携画面。本人確認方式 (a)、V2 の照会元 (b)、案内 URL (c)、旧予約 ID 対応データの正本と登録手順 (d) は未決定。案内先が承認されるまではオペレーター相談を案内する。
+- LINE-05 では表示・保存済みの SKY-／TEST-／SS- を維持する。同一予約の根拠は V2 の内部 ID（CUID）か、旧予約内部 ID と CUID の承認済み1対1対応だけ。番号の接頭辞・日付・末尾から対応を推定しない。通知の重複排除には CUID・イベント種別・確定操作 ID を使う。対応のない旧イベントや曖昧な対応はエラーログに記録し、紐付け・重複統合・新規配信を止める。本人確認と LINE アカウント認可は別途必要。合成データのみ検証対象で、合意済み対応データが必要な QA は BLOCKED。[通知実装計画と判断事項](docs/notification-implementation-plan-phase74.md)
+
+### 送信ログの運用とリリース
+
+共通配信の再送有無は「送信ログ」の「結果」「エラー内容」「次回試行日時」で確認します。「失敗(再試行待ち)」の共通配信は予定時刻に達すると、時間主導トリガーまたは管理メニューの再送操作で処理できます。「確認待ち」は LINE の受付結果を確認するための終端状態です。[通知の重複排除と予約番号の連携契約](docs/notification-dedup-contract.md)
+
+ローカル検証の結果を確認し、個別承認を得てから `clasp push` と既存ウェブアプリのデプロイ更新を行います。反映後は管理メニューの「LINE接続チェック」で反映状況を確認します。[GAS Web アプリのデプロイ・更新手順](#6-gas-web-アプリのデプロイ更新手順)
 
 ## リポジトリ構成
 
@@ -631,3 +664,20 @@ SKY-STANDARD/
 ├── tests/           モックテスト
 └── tools/           画像生成スクリプト
 ```
+
+### 運営 LINE グループ通知
+
+本番の `GROUP_NOTIFICATION_LIVE` は未設定または `OFF` で運用する。GAS 経由に切り替える場合の署名、宛先の設定、BACK 側に残る作業は [通知契約](docs/notification-dedup-contract.md#運営-line-グループ向け-gas-アダプター) を参照。業務通知の試行履歴は BACK の配信台帳で確認する。
+
+**テストグループへの送信**
+
+この試験に使うのは専用 GAS のスクリプト ID と、そのプロジェクトの Script Properties。GAS ウェブアプリのデプロイ ID、LIFF アプリのエンドポイント、BACK 連携用の署名シークレットはこの試験では使わない。
+
+1. `npm run test-env:build` を実行し、`build/test-env/all-in-one.gs` とテスト用マニフェストを専用 GAS のエディタに反映する。対象は Apps Script の「プロジェクトの設定」にあるスクリプト ID で照合する。この試験はエディタ実行だけで完結する。
+2. 専用スプレッドシートを作成して空の「送信ログ」タブを用意する。URL の `/spreadsheets/d/` に続くスプレッドシート ID を専用 GAS の `SPREADSHEET_ID` に、実行者の Google アカウントを `ADMIN_USERS` に設定する。
+3. 専用 LINE 公式アカウントのグループ参加を許可し、専用グループに招待する。テストチャネルの「Messaging API設定」で発行・管理しているアクセストークンを専用 GAS の `LINE_CHANNEL_ACCESS_TOKEN` に設定する。専用チャネルの署名検証済み Webhook でグループ参加イベントの `source.groupId` を確認し、`GROUP_NOTIFICATION_TEST_GROUP_ID` に設定する。
+4. `GROUP_NOTIFICATION_TEST=ON` と `GROUP_NOTIFICATION_TEST_RUN_ID`（例 `smoke-01`）を設定する。`GROUP_NOTIFICATION_LIVE` は未設定または `OFF` にする。テスト送信専用の GAS では `GROUP_NOTIFICATION_ROUTES` も空欄でよい。
+5. GAS エディタで `runGroupNotificationTest` を実行し、「【テスト】【新規予約受付】」の受信と、送信ログの「成功」「イベントID」「送信ID」を確認する。同じ実行 ID でもう一度実行し、`duplicate: true`、同じ送信 ID、グループの受信と送信ログが各1件であることを確認する。別の試験を送るときは実行 ID を変更する。
+6. 一時エラーは送信ログの「次回試行日時」以降に専用環境の再送トリガーまたは管理メニューから再送できる。初回を含め最大6試行で、初回から23時間以内に限定される。「確認待ち」の場合はテストグループの受信状況を確認する。
+
+`GROUP_NOTIFICATION_TEST_EVENT_TYPE` で `FLIGHT_REMINDER`（UUID のイベント ID）、`RESERVATION_CHANGE_REQUESTED`（追加決済依頼額）、`RESERVATION_CANCELLED`（全額返金）、`FLIGHT_CANCELLED`（一部返金）を選べる。未設定時は `REQUEST_RECEIVED`。種別を切り替えるときは実行 ID も変更する。ローカルでの検証は `node --test tests/group-notification.test.js` で実行できる。

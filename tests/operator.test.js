@@ -174,10 +174,22 @@ test('フライト予約について：予約サイト（未公開なら準備�
   assert.equal(e.cache.get('inq:' + USER) || null, null, '入力待ちにしない');
   const e2 = env();
   e2.setSetting('BOOKING_SITE_URL', 'https://sky-standard.example/');
-  post(e2, postback('a=inq_cat&c=1'));
+  post(e2, postback('a=inq_start'));
+  const menu = replies(e2).at(-1).json.messages[0];
+  const flight = menu.quickReply.items.find((i) => i.action.label === 'フライト予約について');
+  post(e2, postback(flight.action.data));
   const msgs = replies(e2).pop().json.messages;
   assert.equal(msgs[0].template.actions[0].uri, 'https://sky-standard.example/');
   assert.deepEqual(msgs[msgs.length - 1].quickReply.items.map((i) => i.action.data), ['a=inq_operator']);
+  assert.equal(e2.rows(SHEET).length, 0);
+  post(e2, postback(msgs.at(-1).quickReply.items[0].action.data));
+  const inquiry = '本日15時に2名で搭乗できますか？';
+  post(e2, text(inquiry));
+  const [receipt] = e2.rows(SHEET);
+  assert.equal(receipt['内容'], inquiry);
+  assert.equal(receipt['自動返信有効'], false);
+  assert.ok(replyText(replies(e2).at(-1)).includes(receipt['受付ID']));
+  assert.equal(pushes(e2).length, 1);
 });
 
 test('オペレーター対応中は、テキスト・定型語・FAQ・リッチメニュー・画像・postback のいずれにも自動返信しない', () => {

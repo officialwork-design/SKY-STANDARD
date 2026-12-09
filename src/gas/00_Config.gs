@@ -17,7 +17,7 @@ var APP = {
    * 「デプロイ済み Web アプリ」の版を比較して、反映漏れ（clasp push 後に新バージョンを
    * デプロイしていない等）を検出する。コードを変更したら更新する。
    */
-  BUILD: '2026-11-06.2-monitoring',
+  BUILD: '2026-12-10.2',
   TIMEZONE: 'Asia/Tokyo',
   LINE_API_BASE: 'https://api.line.me',
   LINE_DATA_API_BASE: 'https://api-data.line.me',
@@ -90,6 +90,7 @@ var ID_KEYS = {
   GAS_WEBAPP_URL: { key: 'GAS_WEBAPP_URL', label: 'GAS WebアプリURL', pattern: /^https:\/\/script\.google\.com\/macros\/s\/[^\s/]+\/exec$/, usedBy: ['Webhook転送先・予約確認API'] },
   BOOKING_SITE_URL: { key: 'BOOKING_SITE_URL', label: 'フライト予約ページURL', pattern: /^https:\/\/[^\s]+$/i, usedBy: ['リッチメニュー', '自動応答'] },
   BOOKING_CONFIRM_URL: { key: 'BOOKING_CONFIRM_URL', label: '予約確認ページURL', pattern: /^https:\/\/[^\s]+$/i, usedBy: ['リッチメニュー（LIFF ID 未設定時）'] },
+  V2_RESERVATION_CONFIRM_URL: { key: 'V2_RESERVATION_CONFIRM_URL', label: 'V2 予約確認画面URL', pattern: /^https:\/\/[^\s]+$/i, usedBy: ['V2 予約確認の案内'] },
   PLAN_LIST_URL: { key: 'PLAN_LIST_URL', label: 'プラン一覧ページURL', pattern: /^https:\/\/[^\s]+$/i, usedBy: ['リッチメニュー', '自動応答'] },
   CHARTER_URL: { key: 'CHARTER_URL', label: 'チャーターページURL', pattern: /^https:\/\/[^\s]+$/i, usedBy: ['自動応答'] },
   FAQ_PAGE_URL: { key: 'FAQ_PAGE_URL', label: 'よくある質問ページURL', pattern: /^https:\/\/[^\s]+$/i, usedBy: ['リッチメニュー', '自動応答'] },
@@ -148,6 +149,7 @@ var PROP_KEYS = {
   ALLOW_UNSIGNED_WEBHOOK: 'ALLOW_UNSIGNED_WEBHOOK',
   ADMIN_USERS: 'ADMIN_USERS',
   RESERVATION_API_ALLOWED_HOST: 'RESERVATION_API_ALLOWED_HOST',
+  V2_RESERVATION_CONFIRM_ALLOWED_HOST: 'V2_RESERVATION_CONFIRM_ALLOWED_HOST',
   /** Webhook 受信方式: direct（既定・GAS単体・署名検証なし）/ relay（署名検証リレー経由） */
   WEBHOOK_MODE: 'WEBHOOK_MODE',
   /** 自動保存: ボットのユーザーID（destination の照合用。秘密情報ではない） */

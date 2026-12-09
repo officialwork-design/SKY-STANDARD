@@ -12,6 +12,9 @@ const BOT = 'U' + 'f'.repeat(32);
 const USER = 'U' + 'a'.repeat(32);
 const OTHER = 'U' + 'b'.repeat(32);
 const RID = 'SKY-20261201-A1B2C3';
+const SS = 'SS-20261201-AB2CD9';
+const V2_HOST = 'booking.example.test';
+const V2_URL = 'https://' + V2_HOST + '/reservation/confirmation';
 const API = 'https://api.sky.example';
 const GOOD = new Set();
 
@@ -27,11 +30,13 @@ const SITE_RESV = {
 };
 
 /**
- * @param {{api?:boolean, linked?:Object<string,string>, apiDown?:boolean, contact?:string, resv?:Object}} o
+ * @param {{api?:boolean, linked?:Object<string,string>, apiDown?:boolean, contact?:string, resv?:Object,
+ *   requestedId?:string, list?:Object[], mode?:string}} o
  */
 function env(o = {}) {
   const state = { linked: Object.assign({}, o.linked || {}), apiCalls: [] };
   const resv = Object.assign({}, SITE_RESV, o.resv || {});
+  const requestedId = o.requestedId || RID;
   const e = createGasEnv({
     props: { LINE_CHANNEL_ACCESS_TOKEN: 'tok', SPREADSHEET_ID: '1pzu1_-X8-Y7AhAq4ctwgfliYnImkPe6sa4d_TBth1Es',
       RESERVATION_API_KEY: 'api-key-SECRET', RESERVATION_API_ALLOWED_HOST: 'api.sky.example' },
@@ -47,12 +52,13 @@ function env(o = {}) {
         if (o.apiDown) return { code: 503, body: {} };
         if (url.indexOf('/line/reservations?lineUserId=') !== -1) {
           const uid = decodeURIComponent(url.split('lineUserId=')[1]);
-          return { code: 200, body: { reservations: state.linked[RID] === uid ? [Object.assign({}, resv, { lineUserId: uid })] : [] } };
+          const reservations = o.list || (state.linked[requestedId] === uid ? [Object.assign({}, resv, { lineUserId: uid })] : []);
+          return { code: 200, body: { reservations } };
         }
         if (url.indexOf('/line/link') !== -1) {
           const b = JSON.parse(params.payload);
-          if (b.reservationId === RID && b.contact === (o.contact || '09012345678')) {
-            state.linked[RID] = b.lineUserId;
+            if (b.reservationId === requestedId && b.contact === (o.contact || '09012345678')) {
+            state.linked[requestedId] = b.lineUserId;
             return { code: 200, body: { linked: true, reservation: Object.assign({}, resv, { lineUserId: b.lineUserId }) } };
           }
           return { code: 404, body: { linked: false } };
@@ -91,7 +97,7 @@ test('予約確認 → 予約IDの入力を案内し、入力待ちにする（1
   const e = env();
   post(e, postback('a=rsv_start'));
   const m = last(e)[0];
-  assert.equal(m.text, '🔖 ご予約の確認ですね。\n予約IDを入力してくださいませ。\n（例：SKY-20261101-A1B2C3）');
+  assert.equal(m.text, '🔖 ご予約の確認ですね。\n予約IDを入力してくださいませ。\n（例：SKY-20261101-A1B2C3、SS-20261101-AB2CD3）');
   assert.deepEqual(qr(m).map((a) => a.data), ['a=rsv_cancel']);
   assert.deepEqual(JSON.parse(e.cache.get('rsv:' + USER)), { step: 'id', n: 0 });
   post(e, postback('a=rsv_cancel'));
@@ -130,7 +136,7 @@ test('形式が違う予約IDは再入力を案内し、3回で入力待ちを�
   const e = env();
   post(e, postback('a=rsv_start'));
   post(e, text('12345'));
-  assert.match(lastText(e), /予約IDの形式が正しくないようでございます/);
+  assert.equal(lastText(e), '🔖 予約IDの形式が正しくないようでございます。\n「SKY-」または「SS-」から始まる予約IDを、もう一度ご入力くださいませ。');
   assert.equal(JSON.parse(e.cache.get('rsv:' + USER)).n, 1);
   post(e, text('SKY-2026'));
   post(e, text('ABC'));
@@ -140,6 +146,140 @@ test('形式が違う予約IDは再入力を案内し、3回で入力待ちを�
 });
 
 /* ---------- 6. 本人確認 ---------- */
+
+test('予約番号の形式：SKY・TEST・SS を受理し、全角・小文字・空白・異体ハイフンを正規化する', () => {
+  const e = env();
+  for (const [input, expected] of [
+    [RID, RID], ['TEST-20261201-A1B2C3', 'TEST-20261201-A1B2C3'], [SS, SS],
+    ['　ｓｓ－２０２６１２０１−ａｂ２ ｃｄ９　', SS], ['ss-20261201-ab2cd9', SS],
+    ['SS-20261201-ABCDEF', 'SS-20261201-ABCDEF']
+  ]) assert.equal(e.ctx.normalizeReservationId_(input), expected);
+});
+
+test('予約番号の形式：SS の除外文字・桁数違い・旧型の混在や対象外の接頭辞を拒否する', () => {
+  const e = env();
+  for (const input of [
+    'SS-20261201-IB2CD9', 'SS-20261201-OB2CD9', 'SS-20261201-0B2CD9', 'SS-20261201-1B2CD9',
+    'SS-20261201-A1B2C3', 'SS-20261201-AB2CD', 'SS-20261201-AB2CD99', 'SS-2026121-AB2CD9',
+    'SX-20261201-AB2CD9', 'SKY-20261201-AB2Z99', 'TEST-20261201-GBCDEF'
+  ]) assert.equal(e.ctx.normalizeReservationId_(input), '', input);
+});
+
+test('SS は所有者・不存在・照会モードに関係なく同じ案内を返し、予約管理を読まない', () => {
+  const missing = env();
+  post(missing, [postback('a=rsv_start'), text(SS)]);
+  const absent = last(missing);
+  assert.match(absent[0].text, /V2 予約確認画面へのご案内/);
+  assert.deepEqual(qr(absent[0]).map((action) => action.data), ['a=inq_operator']);
+  for (const [uid, mode] of [[USER, 'LINE_LINKED'], [OTHER, 'LINE_LINKED'], [USER, 'OFF']]) {
+    const e = env({ mode });
+    sheetResv(e, uid, '予約確定', SS);
+    const before = JSON.stringify(e.sheets['予約管理'].data);
+    const readRows = e.ctx.readRows_;
+    e.ctx.readRows_ = (sheet) => {
+      assert.notEqual(sheet, '予約管理');
+      return readRows(sheet);
+    };
+    post(e, [postback('a=rsv_start'), text('ｓｓ－２０２６１２０１－ａｂ２ｃｄ９')]);
+    assert.deepEqual(last(e), absent);
+    assert.equal(e.cache.get('rsv:' + USER) || null, null);
+    assert.equal(JSON.stringify(e.sheets['予約管理'].data), before);
+    assert.equal(e.linePosts('/v2/bot/message/push').length, 0);
+  }
+});
+
+test('SS は HTTPS と許可ホストがそろった V2 確認 URL を返信し、API を呼ばない', () => {
+  const e = env({ api: true, list: [{ ...SITE_RESV, reservationId: SS, lineUserId: USER }] });
+  e.setSetting('V2_RESERVATION_CONFIRM_URL', V2_URL);
+  e.props.V2_RESERVATION_CONFIRM_ALLOWED_HOST = V2_HOST.toUpperCase();
+  post(e, [postback('a=rsv_start'), text(SS)]);
+  const [message] = last(e);
+  assert.match(message.template.text, /V2 予約確認画面/);
+  assert.equal(message.template.actions[0].uri, V2_URL);
+  assert.doesNotMatch(JSON.stringify(message), /東京夜景|ご予約内容|SS-20261201/);
+  assert.deepEqual(e.state.apiCalls, []);
+  assert.equal(e.cache.get('rsv:' + USER) || null, null);
+});
+
+test('SS は URL や許可ホストの未設定・不正時にリンクなしでオペレーターへ案内する', () => {
+  for (const [url, host] of [
+    ['', V2_HOST], [V2_URL, ''], [V2_URL, 'wrong.example.test'],
+    ['http://' + V2_HOST, V2_HOST], ['https://' + V2_HOST + '.evil.example.test', V2_HOST],
+    ['https://' + V2_HOST + '@evil.example.test', V2_HOST], ['https://evil.example.test@' + V2_HOST, V2_HOST],
+    ['https://' + V2_HOST + '\\@evil.example.test', V2_HOST], ['https://' + V2_HOST + ':8443/', V2_HOST]
+  ]) {
+    const e = env({ api: true });
+    if (url) e.setSetting('V2_RESERVATION_CONFIRM_URL', url);
+    if (host) e.props.V2_RESERVATION_CONFIRM_ALLOWED_HOST = host;
+    post(e, [postback('a=rsv_start'), text(SS)]);
+    const [message] = last(e);
+    assert.match(message.text, /オペレーターにご相談/);
+    assert.doesNotMatch(JSON.stringify(message), /https?:\/\/|"uri"/);
+    assert.deepEqual(e.state.apiCalls, []);
+  }
+});
+
+test('既存の SS 変更・キャンセルボタンと旧連絡先入力待ちは案内に置き換え、照会・紐付けしない', () => {
+  for (const mode of ['OFF', 'LINE_LINKED']) {
+    const e = env({ api: true, mode, requestedId: SS, resv: { reservationId: SS } });
+    for (const action of ['rsv_change', 'rsv_cancel_req']) {
+      post(e, postback('a=' + action + '&rid=' + SS));
+      assert.match(lastText(e), /V2 予約確認画面へのご案内/);
+    }
+    e.cache.set('rsv:' + USER, JSON.stringify({ step: 'contact', rid: SS }));
+    post(e, text('guest@example.test'));
+    assert.match(lastText(e), /V2 予約確認画面へのご案内/);
+    assert.deepEqual(e.state.apiCalls, []);
+    assert.equal(e.cache.get('rsv:' + USER) || null, null);
+    assert.equal(e.sheets['予約管理'].data.length, 1);
+  }
+});
+
+test('SS は旧 LIFF の紐付け・一覧からも予約詳細を開示しない', () => {
+  const exact = { ...SITE_RESV, reservationId: SS, lineUserId: USER };
+  const e = env({ api: true, list: [exact, { ...SITE_RESV, lineUserId: USER }] });
+  assert.equal(e.ctx.linkReservation_(USER, SS, 'guest@example.test').error, 'v2_guidance');
+  assert.deepEqual(e.state.apiCalls, []);
+  assert.deepEqual(Array.from(e.ctx.listReservationsForUser_(USER), (r) => r.reservationId), [RID]);
+  assert.equal(e.sheets['予約管理'].data.length, 1);
+  const sheet = env();
+  sheetResv(sheet, USER, '予約確定', SS);
+  sheetResv(sheet, USER);
+  assert.deepEqual(Array.from(sheet.ctx.listReservationsForUser_(USER), (r) => r.reservationId), [RID]);
+});
+
+test('別予約や他人の LINE からは番号の日付と末尾が一致しても予約を開示しない', () => {
+  const e = env();
+  const ownLegacy = 'SKY-20261201-ABCDEF';
+  const otherLegacy = 'TEST-20261201-ABCDEF';
+  const ownV2 = 'SS-20261201-ABCDEF';
+  sheetResv(e, USER, '予約確定', ownLegacy);
+  sheetResv(e, OTHER, '予約確定', otherLegacy);
+  sheetResv(e, USER, '予約確定', ownV2);
+  post(e, [postback('a=rsv_start'), text(ownLegacy)]);
+  assert.match(lastText(e), /ご予約内容/);
+  post(e, [postback('a=rsv_start'), text(otherLegacy)]);
+  assert.doesNotMatch(lastText(e), /ご予約内容|東京夜景/);
+  post(e, [postback('a=rsv_start', { userId: OTHER }), text(ownLegacy, { userId: OTHER })]);
+  assert.doesNotMatch(lastText(e), /ご予約内容|東京夜景/);
+  post(e, [postback('a=rsv_start', { userId: OTHER }), text(ownV2, { userId: OTHER })]);
+  assert.match(lastText(e), /V2 予約確認画面へのご案内/);
+  assert.doesNotMatch(lastText(e), /ご予約内容|東京夜景/);
+});
+
+test('TEST 番号は既存の本人確認と時間あたりの照合回数制限を維持する', () => {
+  const testId = 'TEST-20261201-A1B2C3';
+  const e = env({ api: true, requestedId: testId, resv: { reservationId: testId } });
+  const limit = e.ctx.APP.LINK_ATTEMPT_LIMIT_PER_HOUR;
+  for (let i = 0; i < limit; i++) {
+    post(e, [postback('a=rsv_start'), text(testId), text('09099999999')]);
+    assert.match(lastText(e), /ご本人様を確認できませんでした/);
+  }
+  post(e, [postback('a=rsv_start'), text(testId), text('09012345678')]);
+  assert.match(lastText(e), /確認の回数が上限に達しました/);
+  assert.doesNotMatch(lastText(e), /東京夜景|ご予約内容/);
+  assert.equal(e.state.apiCalls.filter((call) => call.method === 'post').length, limit);
+});
 
 test('他人の予約ID（シートで別の LINE アカウントに紐づく）は表示せず、存在の有無も答えない', () => {
   const e = env();

@@ -6,9 +6,9 @@
   <meta name="robots" content="noindex, nofollow">
   <meta name="referrer" content="no-referrer">
   <title>予約確認｜SKY STANDARD</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=2026-12-10.2">
   <script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js" defer></script>
-  <script src="app.js" defer></script>
+  <script src="app.js?v=2026-12-10.2" defer></script>
 </head>
 <body>
   <header class="brand">
@@ -37,24 +37,32 @@
     <section id="view-list" class="view" hidden>
       <h1 class="h1">ご予約一覧</h1>
       <ul id="list" class="cards"></ul>
+      <div class="actions">
+        <button id="btn-enter-number" class="btn btn--ghost" type="button">別の予約番号を入力する</button>
+      </div>
     </section>
 
     <!-- 予約なし・本人確認 -->
     <section id="view-empty" class="view" hidden>
-      <h1 class="h1">ご予約が見つかりません</h1>
-      <p class="muted">このLINEアカウントに紐づくご予約はありません。予約サイトでご予約済みの場合は、予約番号とご予約時の電話番号またはメールアドレスで本人確認を行うと、ご予約を表示できます。</p>
+      <button id="btn-number-back" class="link" type="button" hidden>‹ 一覧に戻る</button>
+      <h1 class="h1" id="link-heading">ご予約が見つかりません</h1>
+      <p class="muted">予約サイトでご予約済みの場合は、予約番号を入力してください。</p>
       <form id="link-form" class="form" novalidate>
         <label class="field">
           <span>予約番号</span>
           <input id="link-id" name="reservationId" autocomplete="off" inputmode="text" maxlength="64" required>
         </label>
-        <label class="field">
+        <label id="link-contact-field" class="field" hidden>
           <span>ご予約時の電話番号またはメールアドレス</span>
-          <input id="link-contact" name="contact" autocomplete="off" maxlength="254" required>
+          <input id="link-contact" name="contact" autocomplete="off" maxlength="254" disabled>
         </label>
         <p id="link-msg" class="form__msg" role="alert"></p>
-        <button class="btn btn--gold" type="submit">本人確認して表示する</button>
+        <button id="link-submit" class="btn btn--gold" type="submit">予約番号を確認する</button>
       </form>
+      <div id="v2-guidance" hidden>
+        <p id="v2-guidance-text" class="muted" role="status"></p>
+        <a id="v2-guidance-link" hidden>V2 予約確認画面を開く</a>
+      </div>
     </section>
 
     <!-- 予約詳細 -->

@@ -65,6 +65,15 @@ function testOut_(title, lines) {
   return text;
 }
 
+function runGroupNotificationTest() {
+  assertAdmin_();
+  var info = testGuard_({ needSheet: true, needLine: true });
+  if (!info || typeof info.basicId !== 'string' || !info.basicId.trim()) {
+    throw new Error('テスト用 LINE チャネルのアカウント ID を確認できません。');
+  }
+  return runGroupNotificationTest_();
+}
+
 /* ---------- 1. テスト用スプレッドシート ---------- */
 
 /**

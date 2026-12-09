@@ -364,6 +364,24 @@ test('予約確認: 不正な ID トークン・未指定は auth_failed（予�
   assert.equal(env.doPost({ kind: 'liff_api', action: 'list', userId: USER }).error, 'auth_failed');
 });
 
+test('LIFF API: SS 番号は検証済みユーザーにも案内だけを返し、一覧に含めない', () => {
+  const env = liffEnv(okVerify(USER));
+  seedReservations(env);
+  const v2Number = 'SS-20261208-ABCDEF';
+  const row = env.sheets['予約管理'].data[1].slice();
+  row[0] = v2Number;
+  env.sheets['予約管理'].data.push(row);
+  const request = { kind: 'liff_api', idToken: 'good-token', userId: OTHER };
+  const reply = env.doPost({ ...request, action: 'link', reservationId: v2Number });
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error, 'v2_guidance');
+  assert.match(reply.guidance.text, /オペレーターにご相談/);
+  assert.equal(reply.guidance.url, undefined);
+  assert.equal(reply.reservation, undefined);
+  assert.deepEqual(env.doPost({ ...request, action: 'list' }).reservations.map((r) => r.reservationId), ['R-001']);
+  assert.equal(env.sheets['予約管理'].data[3][0], v2Number);
+});
+
 test('予約確認: aud が異なるトークンは拒否', () => {
   const env = liffEnv(() => ({ code: 200, body: { iss: 'https://access.line.me', sub: USER, aud: '999', exp: Math.floor(Date.now() / 1000) + 600 } }));
   assert.equal(env.doPost({ kind: 'liff_api', action: 'list', idToken: 'x' }).error, 'auth_failed');
@@ -554,7 +572,7 @@ test('setupSheets は既存データを保持し、不足列・設定行のみ�
   assert.deepEqual([...r.columns['送信ログ']], ['冪等キー', 'イベントID', '再試行回数']);
   assert.deepEqual([...r.columns['予約管理']], ['集合場所', '注意事項', '最終イベント日時']);
   settingsBefore.forEach((row, i) => assert.deepEqual(env.sheets['LINE設定'].data[i].slice(0, 3), row));
-  assert.deepEqual([...r.idKeys], ['FAQ_PAGE_URL', 'RESERVATION_CHECK_MODE']);
+  assert.deepEqual([...r.idKeys], ['V2_RESERVATION_CONFIRM_URL', 'FAQ_PAGE_URL', 'RESERVATION_CHECK_MODE']);
   assert.equal(r.missingSheets.length, 0);
   // 2回目は何も追加しない
   const r2 = env.ctx.setupSheets_();
