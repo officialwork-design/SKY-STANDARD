@@ -133,6 +133,11 @@ function groupReservationFields_(snapshot) {
 function renderGroupNotification_(p, adminBase, test) {
   var labels = GROUP_NOTIFICATION_TYPES[p.type];
   var s = p.safeSnapshot;
+  if (p.type === 'PAYMENT_FAILED' && (s.errorCode === 'REFUND_FAILED' || s.errorCode === 'CHANGE_REFUND_FAILED')) {
+    labels = ['返金手続き失敗', '返金未完了（支払い確定済み）'];
+  } else if (p.type === 'PAYMENT_REVIEW_REQUIRED' && s.errorCode === 'REFUND_RESULT_UNKNOWN') {
+    labels = ['返金状態不明', '返金結果の照合が必要'];
+  }
   var lines = [(test ? '【テスト】' : '') + '【' + labels[0] + '】', '', '予約番号：' + s.number]
     .concat(groupReservationFields_(s));
   if (p.type === 'RESERVATION_CHANGE_REQUESTED' || p.type === 'RESERVATION_CHANGED') {
@@ -149,14 +154,11 @@ function renderGroupNotification_(p, adminBase, test) {
   if ((p.type === 'ADDITIONAL_PAYMENT_REQUESTED' || p.type === 'ADDITIONAL_PAYMENT_COMPLETED') && groupAmount_(s.paymentAmount)) {
     lines.push('追加決済額：' + s.paymentAmount.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
   }
-  if (p.type === 'REFUND_COMPLETED') {
-    if (groupAmount_(s.refund)) lines.push('返金額：' + s.refund.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
-    if (s.cancelled === true) lines.push('予約もキャンセルされました。');
-  }
-  if ((p.type === 'RESERVATION_CANCELLED' || p.type === 'FLIGHT_CANCELLED') && groupAmount_(s.refund)) {
+  if ((p.type === 'REFUND_COMPLETED' || p.type === 'RESERVATION_CANCELLED' || p.type === 'FLIGHT_CANCELLED') && groupAmount_(s.refund)) {
     var refundType = s.refundType === '全額' || s.refundType === '一部' ? s.refundType : '';
     lines.push(refundType + '返金額：' + s.refund.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '円');
   }
+  if (p.type === 'REFUND_COMPLETED' && s.cancelled === true) lines.push('予約もキャンセルされました。');
   lines.push('状態：' + labels[1]);
   if (adminBase) lines.push('', '管理画面から予約内容をご確認ください。', adminBase + '/' + p.reservationId);
   return lines.join('\n');

@@ -108,7 +108,7 @@ test('BACK retry preserves the group, payload and retry UUID; only 409 with acce
   assert.equal(env.rows('送信ログ').length, 0);
 });
 
-test('BACK operation types render their own titles and approved snapshot fields', () => {
+test('one unscoped route sends every BACK operations event without geographic identifiers', () => {
   const types = ['REQUEST_RECEIVED', 'REQUEST_APPROVED', 'REQUEST_REJECTED', 'REQUEST_EXPIRED', 'RESERVATION_CHANGE_REQUESTED',
     'RESERVATION_CHANGED', 'ADDITIONAL_PAYMENT_REQUESTED', 'ADDITIONAL_PAYMENT_COMPLETED',
     'RESERVATION_CANCEL_REQUESTED', 'RESERVATION_CANCELLED', 'REFUND_COMPLETED',
@@ -116,25 +116,56 @@ test('BACK operation types render their own titles and approved snapshot fields'
   const titles = ['新規予約受付', '予約確定', '予約否認', '予約申請失効', '予約変更申請', '予約変更確定',
     '追加決済依頼', '追加決済完了', 'キャンセル申請', 'キャンセル確定', '返金完了', '決済失敗',
     '決済状態不明', '搭乗前日', '天候・運航中止'];
-  const { env, payload, request } = setup(types);
+  const { env, payload, request, route } = setup(types);
   env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ [payload.recipientKey]: { ...route, scopes: [{}] } });
+  const { regionId, operatorId, ...unscoped } = payload.safeSnapshot;
   types.forEach((type, i) => {
     const number = ['SKY-20300101-AA1234', 'TEST-001', 'SS-20300101-AB2CD3'][i % 3];
-    const snapshot = { ...payload.safeSnapshot, number, before: { passengers: 1, total: '85000', email: 'private@example.com' },
+    const snapshot = { ...unscoped, number, before: { passengers: 1, total: '85000', email: 'private@example.com' },
       after: { passengers: 2, total: '98000' }, paymentAmount: '13000', refund: '98000', cancelled: true,
-      paymentToken: 'private-payment-token' };
-    const result = env.doPost(request({ ...payload, eventId: 'c' + String(i).padStart(24, '0'),
+      refundType: '全額', paymentToken: 'private-payment-token' };
+    const eventId = type === 'FLIGHT_REMINDER' ? crypto.randomUUID() : 'c' + String(i).padStart(24, '0');
+    const result = env.doPost(request({ ...payload, eventId,
       type, eventKey: id + ':' + type + ':revision-1', safeSnapshot: snapshot, retryKey: crypto.randomUUID() }));
     assert.equal(result.outcome, 'ACCEPTED');
-    const body = env.linePosts('/message/push').at(-1).json.messages[0].text;
+    const pushes = env.linePosts('/message/push');
+    assert.equal(pushes.length, i + 1);
+    const { to, messages } = pushes[i].json;
+    assert.equal(to, group);
+    assert.equal(messages.length, 1);
+    const body = messages[0].text;
     assert.ok(body.startsWith('【' + titles[i] + '】'));
     assert.ok(body.includes('予約番号：' + number));
     assert.doesNotMatch(body, /private@example|private-payment-token/);
     assert.equal(body.includes('追加決済完了：13,000円'), type === 'RESERVATION_CHANGED');
     assert.equal(body.includes('追加決済額：13,000円'), type.startsWith('ADDITIONAL_PAYMENT_'));
     if (type === 'RESERVATION_CHANGED') assert.match(body, /変更前\n人数：1名[\s\S]*変更後\n人数：2名/);
-    if (type === 'REFUND_COMPLETED') assert.match(body, /返金額：98,000円\n予約もキャンセルされました/);
+    if (type === 'REFUND_COMPLETED') assert.match(body, /全額返金額：98,000円\n予約もキャンセルされました/);
   });
+  for (const type of ['NOTIFICATION_SEND_FAILED', 'ADMIN_NOTIFICATION_TEST']) {
+    assert.equal(env.doPost(request({ ...payload, type, eventKey: id + ':' + type })).error, 'GROUP_EVENT_INVALID');
+  }
+  assert.equal(env.linePosts('/message/push').length, types.length);
+});
+
+test('BACK refund errors distinguish failed and unconfirmed refunds from payment failures', () => {
+  const { env, payload, request } = setup(['PAYMENT_FAILED', 'PAYMENT_REVIEW_REQUIRED']);
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  const cases = [
+    ['PAYMENT_FAILED', 'REFUND_FAILED', '返金手続き失敗', '返金未完了（支払い確定済み）'],
+    ['PAYMENT_FAILED', 'CHANGE_REFUND_FAILED', '返金手続き失敗', '返金未完了（支払い確定済み）'],
+    ['PAYMENT_REVIEW_REQUIRED', 'REFUND_RESULT_UNKNOWN', '返金状態不明', '返金結果の照合が必要'],
+    ['PAYMENT_FAILED', undefined, '決済失敗', '決済失敗'],
+    ['PAYMENT_REVIEW_REQUIRED', undefined, '決済状態不明', '決済の照合が必要']
+  ];
+  for (const [type, errorCode, title, status] of cases) {
+    assert.equal(env.doPost(request({ ...payload, type, eventKey: id + ':' + type,
+      retryKey: crypto.randomUUID(), safeSnapshot: { ...payload.safeSnapshot, errorCode } })).outcome, 'ACCEPTED');
+    const lines = env.linePosts('/message/push').at(-1).json.messages[0].text.split('\n');
+    assert.equal(lines[0], '【' + title + '】');
+    assert.ok(lines.includes('状態：' + status));
+  }
 });
 
 test('successful test sends once per run ID and only to the isolated group', () => {
