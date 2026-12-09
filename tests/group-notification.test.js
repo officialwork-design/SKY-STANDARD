@@ -7,7 +7,7 @@ const test = require('node:test');
 const { createGasEnv } = require('./helpers/gas-env');
 
 const group = 'C' + '1'.repeat(32);
-const testGroup = 'C' + '2'.repeat(32);
+const testGroup = 'C' + 'a'.repeat(32);
 const id = 'c' + 'a'.repeat(24);
 const eventId = 'c' + 'b'.repeat(24);
 const adminBase = 'https://admin.example.com/admin/reservations';
@@ -22,6 +22,7 @@ function setup(types = ['REQUEST_RECEIVED']) {
     props: {
       LINE_CHANNEL_ACCESS_TOKEN: 'mock-token', RESERVATION_WEBHOOK_SECRET: secret,
       ADMIN_USERS: 'owner@example.com', SPREADSHEET_ID: 'mock-sheet',
+      GROUP_NOTIFICATION_TEST_GROUP_ID: testGroup,
       GROUP_NOTIFICATION_ROUTES: JSON.stringify({ 'tokyo-a': route }),
       GROUP_NOTIFICATION_ADMIN_BASE_URL: adminBase
     }
@@ -63,10 +64,26 @@ test('group webhook is disabled by default and permits only signed, scoped opera
   assert.equal(env.doPost(request({ ...payload, recipientKey: 'tokyo-b' })).error, 'GROUP_ROUTE_UNAVAILABLE');
   assert.equal(env.doPost(request({ ...payload, type: 'REQUEST_APPROVED', eventKey: id + ':REQUEST_APPROVED' })).error, 'GROUP_ROUTE_UNAVAILABLE');
   assert.equal(env.doPost(request({ ...payload, safeSnapshot: { ...payload.safeSnapshot, operatorId: 'operator-b' } })).error, 'GROUP_ROUTE_UNAVAILABLE');
-  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'tokyo-a': { ...route, groupId: testGroup } });
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'tokyo-a': { ...route, groupId: 'C' + '2'.repeat(32) } });
   assert.equal(env.doPost(request()).error, 'GROUP_ROUTE_UNAVAILABLE');
   env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'tokyo-a': route, duplicate: route });
   assert.equal(env.doPost(request()).error, 'GROUP_CONFIGURATION_INVALID');
+  assert.equal(env.linePosts('/message/push').length, 0);
+});
+
+test('production requires a valid test group exclusion and rejects it in operations routes', () => {
+  const { env, payload, request, route } = setup();
+  assert.equal(env.props.GROUP_NOTIFICATION_TEST, undefined);
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  for (const value of ['', 'invalid-group-id']) {
+    env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = value;
+    assert.equal(env.doPost(request()).error, 'GROUP_CONFIGURATION_INVALID');
+  }
+  env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
+  const groupId = testGroup.toUpperCase();
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ [payload.recipientKey]: { ...route, groupId } });
+  assert.equal(env.doPost(request({ ...payload, routeVersion: env.ctx.groupNotificationRouteVersion_(groupId, adminBase) })).error,
+    'GROUP_CONFIGURATION_INVALID');
   assert.equal(env.linePosts('/message/push').length, 0);
 });
 
@@ -156,11 +173,13 @@ test('BACK refund errors distinguish failed and unconfirmed refunds from payment
     ['PAYMENT_FAILED', 'REFUND_FAILED', '返金手続き失敗', '返金未完了（支払い確定済み）'],
     ['PAYMENT_FAILED', 'CHANGE_REFUND_FAILED', '返金手続き失敗', '返金未完了（支払い確定済み）'],
     ['PAYMENT_REVIEW_REQUIRED', 'REFUND_RESULT_UNKNOWN', '返金状態不明', '返金結果の照合が必要'],
+    ['PAYMENT_REVIEW_REQUIRED', 'CHANGE_REFUND_UNKNOWN', '返金状態不明', '返金結果の照合が必要'],
     ['PAYMENT_FAILED', undefined, '決済失敗', '決済失敗'],
     ['PAYMENT_REVIEW_REQUIRED', undefined, '決済状態不明', '決済の照合が必要']
   ];
   for (const [type, errorCode, title, status] of cases) {
-    assert.equal(env.doPost(request({ ...payload, type, eventKey: id + ':' + type,
+    const eventKey = id + ':' + type + (errorCode === 'CHANGE_REFUND_UNKNOWN' ? ':' + crypto.randomUUID() : '');
+    assert.equal(env.doPost(request({ ...payload, type, eventKey,
       retryKey: crypto.randomUUID(), safeSnapshot: { ...payload.safeSnapshot, errorCode } })).outcome, 'ACCEPTED');
     const lines = env.linePosts('/message/push').at(-1).json.messages[0].text.split('\n');
     assert.equal(lines[0], '【' + title + '】');

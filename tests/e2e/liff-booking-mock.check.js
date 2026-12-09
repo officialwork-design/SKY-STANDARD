@@ -103,7 +103,7 @@ function browserCheck(name, scenario, check) {
       viewport: { width: 375, height: 812 },
       serviceWorkers: 'block'
     });
-    const gas = createGasMockEnv({ source: scenario.source });
+    const gas = createGasMockEnv(scenario);
     const requests = [];
     const blocked = [];
     const routeErrors = [];
@@ -154,6 +154,9 @@ browserCheck('予約APIで本人確認し、再取得とシート同期', {
 }, async (page, gas, requests) => {
   await page.locator('#view-empty').waitFor({ state: 'visible' });
   await page.locator('#link-id').fill(UNLINKED_RESERVATION_ID);
+  await page.locator('#link-form button').click();
+  await page.getByText(/予約番号と電話番号またはメールアドレスを入力してください/).waitFor();
+  assert.equal(requests.length, 1);
   await page.locator('#link-contact').fill('wrong@example.test');
   await page.locator('#link-form button').click();
   await page.getByText(/一致するご予約が見つかりません/).waitFor();
@@ -168,6 +171,47 @@ browserCheck('予約APIで本人確認し、再取得とシート同期', {
   assert.ok(gas.rows('予約管理').some((row) =>
     row['予約ID'] === UNLINKED_RESERVATION_ID && row['LINEユーザーID'] === EMPTY_USER_ID));
 });
+
+const v2ConfirmUrl = 'https://v2-booking.test/reservations/confirm';
+for (const [name, config, hasLink] of [
+  ['SS- を承認済みの V2 画面へ案内', { v2ConfirmUrl, v2AllowedHost: 'v2-booking.test' }, true],
+  ['SS- の V2 案内先が未設定なら問い合わせへ案内', {}, false],
+  ['SS- の V2 案内先が許可ホストと異なる場合も問い合わせへ案内', { v2ConfirmUrl, v2AllowedHost: 'other.test' }, false]
+]) {
+  browserCheck(name, { ...config, source: 'api', liff: { idToken: EMPTY_USER_TOKEN, inClient: true } }, async (page, gas, requests) => {
+    const number = 'ｓｓー２０３００１０１－ＡＢ２ＣＤ３';
+    await page.locator('#view-empty').waitFor({ state: 'visible' });
+    const existingRows = gas.rows('予約管理');
+    const contact = page.locator('#link-contact');
+    assert.equal(await contact.isHidden(), true);
+    if (hasLink) {
+      await page.locator('#link-id').fill(UNLINKED_RESERVATION_ID);
+      await contact.fill(CONTACT);
+    }
+    await page.locator('#link-id').fill(number);
+    assert.equal(await contact.isHidden(), true);
+    await page.locator('#link-form button').click();
+    await page.locator('#v2-guidance').waitFor({ state: 'visible' });
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1].postDataJSON(), {
+      kind: 'liff_api', action: 'link', idToken: EMPTY_USER_TOKEN, reservationId: number
+    });
+    assert.equal(gas.fetchCalls.some((call) => call.url.endsWith('/line/link')), false);
+    assert.deepEqual(gas.rows('予約管理'), existingRows);
+    const link = page.getByRole('link', { name: 'V2 予約確認画面を開く' });
+    if (hasLink) {
+      assert.equal(await link.getAttribute('href'), v2ConfirmUrl);
+      await page.locator('#link-id').fill(UNLINKED_RESERVATION_ID);
+      assert.equal(await link.isHidden(), true);
+      assert.equal(await contact.isVisible(), true);
+    } else {
+      assert.equal(await link.count(), 0);
+      assert.match(await page.locator('#v2-guidance-text').textContent(), /オペレーターにご相談/);
+      await page.getByRole('button', { name: 'LINEで問い合わせる' }).click();
+      assert.deepEqual(await page.evaluate(() => window.__liffMock.messages), [{ type: 'text', text: 'お問い合わせ' }]);
+    }
+  });
+}
 
 browserCheck('未ログイン時にテスト用ログインへ遷移', {
   liff: { loggedIn: false }, fragment: '#fixture'

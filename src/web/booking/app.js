@@ -19,6 +19,7 @@
   function show(id) {
     VIEWS.forEach(function (v) { $(v).hidden = v !== id; });
     $('footer-actions').hidden = !(id === 'view-list' || id === 'view-detail' || id === 'view-empty');
+    $('btn-inquiry').textContent = id === 'view-empty' ? 'LINEで問い合わせる' : 'このご予約について問い合わせる';
     window.scrollTo(0, 0);
   }
 
@@ -152,15 +153,55 @@
     });
   }
 
+  function isV2ReservationNumber(id) {
+    // GAS と同じ表記の揺れを SS- の経路判定で受け付ける。
+    return id.normalize('NFKC').replace(/[\s　]/g, '').replace(/[‐－―−ー]/g, '-').toUpperCase().indexOf('SS-') === 0;
+  }
+
+  function updateLinkForm() {
+    var id = $('link-id').value.trim();
+    var needsContact = !!id && !isV2ReservationNumber(id);
+    $('link-contact-field').hidden = !needsContact;
+    $('link-contact').disabled = !needsContact;
+    $('link-contact').required = needsContact;
+    $('link-submit').textContent = needsContact ? '本人確認して表示する' : '予約番号を確認する';
+    $('link-msg').textContent = '';
+    $('v2-guidance').hidden = true;
+  }
+
+  function showV2Guidance(guidance) {
+    guidance = guidance || {};
+    var link = $('v2-guidance-link');
+    // URL と許可ホストの照合は GAS で行う。
+    var url = typeof guidance.url === 'string' && /^https:\/\//i.test(guidance.url) ? guidance.url : '';
+    if (url) link.href = url;
+    else link.removeAttribute('href');
+    link.hidden = !url;
+    $('v2-guidance-text').textContent = guidance.text || 'LINEでお問い合わせください。';
+    $('v2-guidance').hidden = false;
+  }
+
   function onLinkSubmit(ev) {
     ev.preventDefault();
+    var submit = $('link-submit');
+    if (submit.disabled) return;
     var id = $('link-id').value.trim();
-    var contact = $('link-contact').value.trim();
+    var v2 = isV2ReservationNumber(id);
+    var request = { reservationId: id };
     var msg = $('link-msg');
-    if (!id || !contact) { msg.textContent = '予約番号と電話番号またはメールアドレスを入力してください。'; return; }
+    if (!id) { msg.textContent = '予約番号を入力してください。'; return; }
+    if (!v2) {
+      request.contact = $('link-contact').value.trim();
+      if (!request.contact) { msg.textContent = '予約番号と電話番号またはメールアドレスを入力してください。'; return; }
+    }
+    $('v2-guidance').hidden = true;
     msg.textContent = '確認しています…';
-    api('link', { reservationId: id, contact: contact }).then(function (res) {
+    submit.disabled = true;
+    function isCurrentInput() { return $('link-id').value.trim() === id; }
+    api('link', request).then(function (res) {
       if (res.ok) { msg.textContent = ''; return loadReservations(); }
+      if (!isCurrentInput()) return;
+      if (res.error === 'v2_guidance') { msg.textContent = ''; return showV2Guidance(res.guidance); }
       var map = {
         not_matched: '入力内容と一致するご予約が見つかりませんでした。',
         too_many_attempts: '確認の回数が上限に達しました。1時間ほどおいてお試しいただくか、お問い合わせください。',
@@ -169,7 +210,9 @@
         auth_failed: 'ログインの有効期限が切れました。画面を再読み込みしてください。'
       };
       msg.textContent = map[res.error] || '確認できませんでした。時間をおいて再度お試しください。';
-    }).catch(function () { msg.textContent = '通信に失敗しました。再度お試しください。'; });
+    }).catch(function () {
+      if (isCurrentInput()) msg.textContent = '通信に失敗しました。再度お試しください。';
+    }).then(function () { submit.disabled = false; });
   }
 
   function onInquiry() {
@@ -220,7 +263,9 @@
     $('btn-relogin').addEventListener('click', relogin);
     $('btn-back').addEventListener('click', function () { renderList(state.reservations); });
     $('btn-inquiry').addEventListener('click', onInquiry);
+    $('link-id').addEventListener('input', updateLinkForm);
     $('link-form').addEventListener('submit', onLinkSubmit);
+    updateLinkForm();
     start();
   });
 })();

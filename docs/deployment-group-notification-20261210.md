@@ -4,8 +4,8 @@
 
 ## 1. GAS のコードを反映し、既存デプロイを更新する
 
-1. `npm test` の結果を確認する。対象 GAS のスクリプト ID、現行バージョン 14、既存デプロイ ID、Web アプリのアクセス設定を制限された運用記録に控える。
-2. 本番 GAS の `GROUP_NOTIFICATION_LIVE` が未設定または `OFF` であることを確認し、`OFF` を明示してから `clasp push` する。対象は `src/gas`。本番シートがライブラリ HEAD を参照する場合、保存済みコードの変更はこの時点で管理メニューにも反映される。
+1. `npm test` の結果を確認する。対象 GAS のスクリプト ID、現行バージョン 14、既存デプロイ ID、Web アプリのアクセス設定を制限された運用記録に控える。本番シートの「拡張機能 → Apps Script」で `SkyStandard` の参照先を開き、ライブラリ ID、`developmentMode`（`true` は HEAD、`false` は固定版）、`version`、管理メニューの復元元の版番号を控える。HEAD の場合は下記の `clasp pull --versionNumber 14` で版 14 のコードとマニフェストを配備前に取得し、管理メニューの復元元として保管する。配備前の HEAD に必要な変更がある場合は、その保存済みコードも別の空ディレクトリで `clasp pull` して控え、採用する復元元を配備前に確定する。
+2. 本番 GAS の `GROUP_NOTIFICATION_LIVE` が未設定または `OFF` であることを確認し、`OFF` を明示してから `clasp push` する。対象は `src/gas`。本番シートがライブラリ HEAD を参照する場合、保存済みコードの変更はこの時点で管理メニューにも反映される。固定版を参照する場合は配備前に記録した版で動作を確認する。
 3. Apps Script の「デプロイを管理」で既存 Web アプリを編集し、「新バージョン」で更新する。CLI を使う場合は `clasp deploy -i <既存デプロイID> -d "運営LINEグループ通知"`。既存デプロイの `/exec` URL、実行ユーザー、アクセス設定を確認する。「LINE接続チェック」の Web アプリ版表示で `2026-12-10.1` を確認する。
 
 ## 2. Script Properties を確認し、OFF のまま配備確認する
@@ -14,6 +14,7 @@
 
 - `GROUP_NOTIFICATION_LIVE`
 - `GROUP_NOTIFICATION_ROUTES`
+- `GROUP_NOTIFICATION_TEST_GROUP_ID`（運営ルートから除外する専用テストグループ ID）
 - `GROUP_NOTIFICATION_ADMIN_BASE_URL`
 - `RESERVATION_WEBHOOK_SECRET`
 - `LINE_CHANNEL_ACCESS_TOKEN`
@@ -32,6 +33,10 @@
 - `ADMIN_USERS`
 
 配備確認では `OFF` のまま、既存 Webhook と管理メニューの設定を引き継いでいることを点検する。GAS はこの状態で `group_notification` に `FAILED / GROUP_DELIVERY_DISABLED` を返し、LINE を呼び出さない。WEB 側の配信台帳では確定失敗となるため、OFF 期間中は次節の設定を配信ワーカーへ反映しても、運営向けの展開・送信が始まらないようにする。
+
+専用テストグループの ID を専用 GAS と本番 GAS の両方で `GROUP_NOTIFICATION_TEST_GROUP_ID` に設定する。本番の `GROUP_NOTIFICATION_TEST` は `OFF` または未設定とする。本番で `GROUP_NOTIFICATION_LIVE=ON` にする前に、専用 GAS と本番 GAS の除外 ID が一致すること、形式が `C` と16進数32桁であること、本番の `GROUP_NOTIFICATION_ROUTES` の全 `groupId` が大文字小文字を区別せず除外 ID と異なることを確認する。実 ID は確認記録に転記しない。
+
+`npm test` の運営通知モックで、テストモードを有効にしていない LIVE 構成に対し、除外 ID の未設定・形式不正・運営ルートへの登録が `FAILED / GROUP_CONFIGURATION_INVALID` となり、LINE への送信が 0 件であることを確認する。本番設定での照合は `OFF` のまま行う。
 
 ## 3. WEB 設定を準備する
 
@@ -84,11 +89,30 @@
 ## 停止と切り戻し
 
 - **本番の即時停止**は GAS の `GROUP_NOTIFICATION_LIVE=OFF`。新規の LINE 呼び出しを止め、処理中の試行は WEB 台帳で受付結果を確認する。継続停止時は WEB の運営向け GAS 設定を適用前の状態に戻す。共有の URL・署名設定を別機能で使っている場合は、運営配信の設定だけを切り離す。停止中の確定失敗や受付不明を再開時に新しいキーで一括再送しない。
-- **コードの切り戻し**は OFF と WEB 側停止を確認してから、Apps Script の「デプロイを管理」で同じデプロイ ID を編集し、バージョン 14 に戻す。CLI では `clasp deploy -i <既存デプロイID> -V 14`。同じ `/exec` URL がバージョン 14 を参照することを確認する。管理メニューがライブラリ HEAD を参照する場合は、Web アプリのバージョン切り替えと別に HEAD の復元要否を判断する。
+- **Web アプリの切り戻し**は OFF と WEB 側停止を確認してから、Apps Script の「デプロイを管理」で同じデプロイ ID を編集し、バージョン 14 に戻す。CLI では `clasp deploy -i <既存デプロイID> -V 14`。同じ `/exec` URL がバージョン 14 を参照することを確認する。
+- **管理メニューの切り戻し**では、固定版なら配備前に記録したライブラリ ID・版番号・`developmentMode: false` を確認し、参照先を変えていた場合は戻す。HEAD なら本体 GAS の保存済みコードを下記の手順で戻す。Web アプリの版を切り替えても HEAD の保存済みコードは更新されない。
 - **試験の停止**は専用 GAS の `GROUP_NOTIFICATION_TEST=OFF`。専用の再送トリガーを停止し、必要に応じて専用ボットをテストグループから退出させる。
+
+### HEAD 参照時の復元
+
+1. 空の作業ディレクトリに `.clasp.json` を作り、`scriptId` に記録済みの本体 GAS のスクリプト ID、`rootDir` に `.` を指定する。このディレクトリで版 14 のコードを取得する。配備前に取得済みの場合は、保管した同じディレクトリを使う。
+
+   ```bash
+   clasp pull --versionNumber 14
+   clasp status
+   ```
+
+2. 対象が本体 GAS であることと、アップロード対象が復元元のコードと `appsscript.json` の一式であることを確認する。配備前の HEAD の控えを復元元に決めていた場合は、そのディレクトリで同じ確認を行う。OFF と WEB 側停止の確認後、復元元のディレクトリで `clasp push --force` を実行して HEAD を復元する。
+3. スプレッドシートのライブラリ設定を配備前に記録した HEAD 参照に合わせ、下記の管理メニュー確認を行う。
+
+### 配備後・切り戻し後の管理メニュー確認
+
+1. 管理者アカウントで対象スプレッドシートを再読み込みし、「SKY STANDARD」メニューの表示と、記録したライブラリ ID・参照モードを確認する。
+2. 「初期設定 → ID・URL設定チェック」で管理者として実行でき、既存の設定を読み出せることを確認する。「システム管理 → トリガー状態確認」で既存トリガー数と最終実行時刻を確認する。
+3. 「初期設定 → LINE接続チェック」で疎通テストの確認には「いいえ」を選び、ライブラリ側と Web アプリ側のビルド表示を対象の版と照合する。固定版で別の版を参照する場合は、記録した各版と照合する。
 
 ## 既存導線の確認
 
 - WEB の V2 は与信成立後に `REQUEST_RECEIVED` を起票する。参照した WEB の GAS 呼び出しは V2 運営通知、LINE Webhook リレー、有人対応状態、チャット API。旧 `reservation_event` の送信元は確認されなかった。旧 GAS の `BOOKING_RECEIVED` は予約管理シートへの同期と、予約に紐づく顧客宛の通知を扱う。
 - WEB カレンダーの当日選択は公式 LINE への「お問い合わせ」を表示する。LINE トークで「お問い合わせ」→「フライト予約について」→「オペレーターに相談」と進み、希望日時・人数などを送ると受付 ID が発行される。運営通知は既存の問い合わせ通知設定を使う。
-- LINE の「予約確認」は SKY-／TEST- の本人確認と、SS- の V2 案内に対応する。SS- のリンクを表示するには ID管理の `V2_RESERVATION_CONFIRM_URL` と Script Properties の `V2_RESERVATION_CONFIRM_ALLOWED_HOST` が必要。
+- LINE の「予約確認」は SKY-／TEST- の本人確認と、SS- の V2 案内に対応する。旧 LIFF の修正は `src/web/booking/` の静的ファイルを既存の LIFF ホスティングに反映する。SS- のリンクを表示するには ID管理の `V2_RESERVATION_CONFIRM_URL` と Script Properties の `V2_RESERVATION_CONFIRM_ALLOWED_HOST` が必要。旧 LIFF では SS- を入力し、連絡先なしで承認済みの V2 リンクが表示されることと、案内先が未設定の環境では LINE の問い合わせに進めることを確認する。

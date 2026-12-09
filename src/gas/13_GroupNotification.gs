@@ -68,8 +68,11 @@ function groupNotificationRoutes_() {
     return null;
   }
   if (!groupRecord_(routes)) return null;
+  // 本番 GAS にも専用テスト宛先を登録し、LIVE では未設定のまま配信しない。
+  var testGroupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
+  if ((testGroupId || getProp_('GROUP_NOTIFICATION_LIVE') === 'ON') && !GROUP_LINE_ID_PATTERN.test(testGroupId)) return null;
+  var testGroup = testGroupId.toLowerCase();
   var seen = Object.create(null);
-  var testGroup = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID').toLowerCase();
   var valid = Object.keys(routes).every(function (key) {
     var r = routes[key];
     if (!GROUP_ROUTE_KEY_PATTERN.test(key) || !groupRecord_(r) || typeof r.groupId !== 'string' ||
@@ -135,7 +138,7 @@ function renderGroupNotification_(p, adminBase, test) {
   var s = p.safeSnapshot;
   if (p.type === 'PAYMENT_FAILED' && (s.errorCode === 'REFUND_FAILED' || s.errorCode === 'CHANGE_REFUND_FAILED')) {
     labels = ['返金手続き失敗', '返金未完了（支払い確定済み）'];
-  } else if (p.type === 'PAYMENT_REVIEW_REQUIRED' && s.errorCode === 'REFUND_RESULT_UNKNOWN') {
+  } else if (p.type === 'PAYMENT_REVIEW_REQUIRED' && (s.errorCode === 'REFUND_RESULT_UNKNOWN' || s.errorCode === 'CHANGE_REFUND_UNKNOWN')) {
     labels = ['返金状態不明', '返金結果の照合が必要'];
   }
   var lines = [(test ? '【テスト】' : '') + '【' + labels[0] + '】', '', '予約番号：' + s.number]

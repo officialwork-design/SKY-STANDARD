@@ -39,7 +39,7 @@ const RESERVATION_COLUMNS = {
   '予約状態': 'status', '決済状態': 'paymentStatus', '集合場所': 'meetingPoint', '注意事項': 'notes'
 };
 
-function createGasMockEnv({ source = 'sheet' } = {}) {
+function createGasMockEnv({ source = 'sheet', v2ConfirmUrl = '', v2AllowedHost = '' } = {}) {
   assert.ok(['sheet', 'api'].includes(source), 'Unknown reservation source');
   const reservations = [
     { ...RESERVATION },
@@ -100,13 +100,15 @@ function createGasMockEnv({ source = 'sheet' } = {}) {
       SPREADSHEET_ID: SHEET_ID,
       LINE_CHANNEL_ACCESS_TOKEN: BOT_TOKEN,
       RESERVATION_API_ALLOWED_HOST: new URL(BOOKING_API).hostname,
-      RESERVATION_API_KEY: API_KEY
+      RESERVATION_API_KEY: API_KEY,
+      V2_RESERVATION_CONFIRM_ALLOWED_HOST: v2AllowedHost
     },
     sheets: {
       'ID管理': [
         ['設定キー', '設定値'],
         ['LINE_LOGIN_CHANNEL_ID', CHANNEL_ID],
-        ['RESERVATION_API_BASE_URL', source === 'api' ? BOOKING_API : '']
+        ['RESERVATION_API_BASE_URL', source === 'api' ? BOOKING_API : ''],
+        ['V2_RESERVATION_CONFIRM_URL', v2ConfirmUrl]
       ],
       '予約管理': [
         Object.keys(RESERVATION_COLUMNS),
