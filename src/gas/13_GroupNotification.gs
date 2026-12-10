@@ -163,13 +163,19 @@ function renderGroupNotification_(p, adminBase, test) {
   }
   if (p.type === 'REFUND_COMPLETED' && s.cancelled === true) lines.push('予約もキャンセルされました。');
   lines.push('状態：' + labels[1]);
+  if (test && p.type === 'REQUEST_RECEIVED') lines.push('管理者の承認後に予約が確定します。');
   if (adminBase) lines.push('', '管理画面から予約内容をご確認ください。', adminBase + '/' + p.reservationId);
   return lines.join('\n');
 }
 
 /** BACK のワーカーは JSON の outcome を読み取り、同じ配信・試行行に反映する。 */
 function handleGroupNotification_(req) {
-  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON') return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
+  var live = getProp_('GROUP_NOTIFICATION_LIVE') === 'ON';
+  var test = getProp_('GROUP_NOTIFICATION_TEST') === 'ON';
+  if (live && test) return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
+  if (!live && !(test && typeof groupNotificationTestRoute_ === 'function')) {
+    return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
+  }
   var secret = getProp_(PROP_KEYS.RESERVATION_WEBHOOK_SECRET);
   if (!secret || !Number.isSafeInteger(req.ts) || !isFreshTimestamp_(req.ts) ||
       typeof req.payload !== 'string' || req.payload.length > 16000 ||
@@ -185,7 +191,8 @@ function handleGroupNotification_(req) {
   if (!routes || !adminBase || !getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN)) {
     return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
   }
-  var route = Object.prototype.hasOwnProperty.call(routes, p.recipientKey) ? routes[p.recipientKey] : null;
+  var route = test ? groupNotificationTestRoute_(p, adminBase) :
+    Object.prototype.hasOwnProperty.call(routes, p.recipientKey) ? routes[p.recipientKey] : null;
   if (!route || !route.enabled || route.events.indexOf(p.type) === -1 ||
       p.routeVersion !== groupNotificationRouteVersion_(route.groupId, adminBase) ||
       !route.scopes.some(function (scope) {
@@ -193,7 +200,10 @@ function handleGroupNotification_(req) {
       })) return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
 
   try {
-    var sent = pushMessage_(route.groupId, renderGroupNotification_(p, adminBase, false), p.retryKey, true);
+    if (test && !groupNotificationTestChannelReady_()) {
+      return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
+    }
+    var sent = pushMessage_(route.groupId, renderGroupNotification_(p, adminBase, test), p.retryKey, true);
     return { outcome: 'ACCEPTED', httpStatus: sent.status, requestId: sent.requestId, acceptedId: sent.acceptedId };
   } catch (e) {
     if (!(e instanceof LineApiError)) return { outcome: 'RETRY', error: 'GROUP_TRANSPORT_ERROR' };
@@ -235,6 +245,7 @@ function runGroupNotificationTest_() {
   var eventId = eventKey;
   switch (type) {
     case 'REQUEST_RECEIVED':
+    case 'REQUEST_APPROVED':
       break;
     case 'FLIGHT_REMINDER':
       eventId = deterministicUuid_(eventKey);

@@ -26,8 +26,12 @@
 - `GROUP_NOTIFICATION_LIVE`
 - `GROUP_NOTIFICATION_TEST`
 - `GROUP_NOTIFICATION_TEST_GROUP_ID`
-- `GROUP_NOTIFICATION_TEST_RUN_ID`
-- `GROUP_NOTIFICATION_TEST_EVENT_TYPE`
+- `GROUP_NOTIFICATION_TEST_RECIPIENT_KEY`（署名付きスタッフ予約通知用の WEB 側宛先 ID）
+- `GROUP_NOTIFICATION_ADMIN_BASE_URL`（署名付き通知用の認証付きスタッフ予約管理 URL）
+- `RESERVATION_WEBHOOK_SECRET`（署名付き通知用。隔離 WEB と共有）
+- `GROUP_NOTIFICATION_ROUTES`（本番用のルート設定。専用テスト GAS では空欄）
+- `GROUP_NOTIFICATION_TEST_RUN_ID`（エディタから合成通知を送る場合）
+- `GROUP_NOTIFICATION_TEST_EVENT_TYPE`（エディタから合成通知を送る場合）
 - `LINE_CHANNEL_ACCESS_TOKEN`
 - `SPREADSHEET_ID`
 - `ADMIN_USERS`
@@ -76,9 +80,15 @@
 3. `npm run test-env:build` を実行し、生成された `build/test-env/all-in-one.gs` とテスト用マニフェストを専用 GAS のエディタに反映する。専用スプレッドシートに空の「送信ログ」タブを作り、そのシート、実行者の Google アカウント、テストチャネルのトークンを専用 GAS の Script Properties に設定する。
 4. 専用 GAS で `GROUP_NOTIFICATION_LIVE=OFF`、`GROUP_NOTIFICATION_TEST=ON` とし、新しい `GROUP_NOTIFICATION_TEST_RUN_ID` を設定する。独立した試験では `GROUP_NOTIFICATION_ROUTES` を空欄にできる。
 5. GAS エディタで `runGroupNotificationTest` を実行する。イベント種別を未設定にすると `REQUEST_RECEIVED` を送る。テストグループで「【テスト】【新規予約受付】」、送信ログで「成功」「イベントID」「送信ID」を確認する。同じ実行 ID で再実行して `duplicate: true`、同じ送信 ID、受信とログが各1件であることを確認する。
-6. 実行 ID を変え、`GROUP_NOTIFICATION_TEST_EVENT_TYPE` に `FLIGHT_REMINDER`、`RESERVATION_CHANGE_REQUESTED`、`RESERVATION_CANCELLED`、`FLIGHT_CANCELLED` を順に指定する。前日通知、追加決済依頼額、全額返金額、一部返金額を確認する。一時エラーは「次回試行日時」以降に専用環境の再送トリガーまたは管理メニュー「失敗した通知を再送」で確認できる。初回を含め最大6試行、初回から23時間未満。「確認待ち」はグループの受信状況を確認する。
+6. 実行 ID を変え、`GROUP_NOTIFICATION_TEST_EVENT_TYPE` に `REQUEST_APPROVED`、`FLIGHT_REMINDER`、`RESERVATION_CHANGE_REQUESTED`、`RESERVATION_CANCELLED`、`FLIGHT_CANCELLED` を順に指定する。承認、前日通知、追加決済依頼額、全額返金額、一部返金額を確認する。一時エラーは「次回試行日時」以降に専用環境の再送トリガーまたは管理メニュー「失敗した通知を再送」で確認できる。初回を含め最大6試行、初回から23時間未満。「確認待ち」はグループの受信状況を確認する。
 
-エディタ実行で確認できるのは専用テスト宛先への合成通知。署名付き `group_notification`、15種別の受付、再送時の同一キー、受付 ID 付き HTTP 409 の判定は `npm test` のモックで確認する。WEB と GAS の実接続試験が必要な場合は、両方を隔離し、テストチャネルに属する専用グループを使う。
+### 公開予約のスタッフ試験を WEB と通す
+
+1. 専用テストビルドの Web アプリを使う。専用 GAS は `GROUP_NOTIFICATION_TEST=ON`、`GROUP_NOTIFICATION_LIVE=OFF` とし、隔離 WEB の宛先 ID を `GROUP_NOTIFICATION_TEST_RECIPIENT_KEY` と一致させる。管理 URL は `/admin/payjp-test/reservation` を使い、`GROUP_NOTIFICATION_ADMIN_BASE_URL` と WEB の `NOTIFICATION_GAS_ADMIN_BASE_URL` を一致させる。
+2. 隔離 WEB は署名付き `group_notification` を専用 GAS にだけ送る。対象は `REQUEST_RECEIVED` と `REQUEST_APPROVED`。専用テストグループ ID と管理 URL から既存の方式で `routeVersion` を計算し、再試行には配信行の同じ宛先、ペイロード、`retryKey` を使う。
+3. 同一予約で「【テスト】【新規予約受付】」と「【テスト】【予約確定】」が各1件届き、SS-予約番号と管理画面に渡す内部 ID が一致することを確認する。結果と試行履歴は WEB の通知台帳で確認する。LINE の受付 ID が付いた HTTP 409 は送信済みとして扱う。
+
+WEB の既存の TEST ワーカーは LINE の直接送信を使用する。この手順を通すには、隔離 WEB の運営通知を専用 GAS 経由に接続し、同じ配信の直接送信経路を止める変更が必要。署名付きの受付・承認、宛先分離、同一キーでの再送は `npm test` のモックで確認する。
 
 ## 5. LIVE を有効にする
 

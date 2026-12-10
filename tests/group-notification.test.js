@@ -14,11 +14,11 @@ const adminBase = 'https://admin.example.com/admin/reservations';
 const key = crypto.randomUUID();
 const secret = 'mock-secret';
 
-function setup(types = ['REQUEST_RECEIVED']) {
+function setup(types = ['REQUEST_RECEIVED'], options = {}) {
   const route = { groupId: group, enabled: true, events: types, scopes: [{ regionId: 'tokyo', operatorId: 'operator-a' }] };
   const env = createGasEnv({
-    extraFiles: [path.join(__dirname, '../src/test-env/TestEnv.gs')],
-    scriptId: 'mock-test-project',
+    extraFiles: options.productionBuild ? [] : [path.join(__dirname, '../src/test-env/TestEnv.gs')],
+    scriptId: options.scriptId || 'mock-test-project',
     props: {
       LINE_CHANNEL_ACCESS_TOKEN: 'mock-token', RESERVATION_WEBHOOK_SECRET: secret,
       ADMIN_USERS: 'owner@example.com', SPREADSHEET_ID: 'mock-sheet',
@@ -125,6 +125,96 @@ test('BACK retry preserves the group, payload and retry UUID; only 409 with acce
   assert.equal(env.rows('送信ログ').length, 0);
 });
 
+const testAdminBase = 'https://test.example.com/admin/payjp-test/reservation';
+const testRecipientKey = 'staff-test';
+
+function staffBooking({ env, payload }) {
+  Object.assign(env.props, {
+    GROUP_NOTIFICATION_LIVE: 'OFF',
+    GROUP_NOTIFICATION_TEST: 'ON',
+    GROUP_NOTIFICATION_TEST_RECIPIENT_KEY: testRecipientKey,
+    GROUP_NOTIFICATION_ADMIN_BASE_URL: testAdminBase
+  });
+  return { ...payload, recipientKey: testRecipientKey,
+    routeVersion: env.ctx.groupNotificationRouteVersion_(testGroup, testAdminBase) };
+}
+
+test('signed staff receipt and approval share one SS number and are retried only on the test group', () => {
+  const fixture = setup();
+  const { env, request } = fixture;
+  const receipt = staffBooking(fixture);
+  const approval = { ...receipt, type: 'REQUEST_APPROVED', eventKey: id + ':REQUEST_APPROVED',
+    eventId: 'c' + 'd'.repeat(24), retryKey: crypto.randomUUID() };
+  const accepted = new Set();
+  let temporaryFailure = true;
+  env.setFetch((url, params) => {
+    if (url.endsWith('/bot/info')) return { code: 200, body: { basicId: '@test' } };
+    const retryKey = params.headers['X-Line-Retry-Key'];
+    if (temporaryFailure) {
+      temporaryFailure = false;
+      return { code: 503, body: '{}' };
+    }
+    if (accepted.has(retryKey)) {
+      return { code: 409, body: '{}', headers: { 'X-Line-Accepted-Request-Id': 'staff-accepted' } };
+    }
+    accepted.add(retryKey);
+    return { code: 200, body: '{}' };
+  });
+
+  assert.equal(env.doPost(request(receipt)).outcome, 'RETRY');
+  assert.equal(env.doPost(request(receipt)).outcome, 'ACCEPTED');
+  assert.equal(env.doPost(request(receipt)).acceptedId, 'staff-accepted');
+  assert.equal(env.doPost(request(approval)).outcome, 'ACCEPTED');
+  assert.equal(env.doPost(request(approval)).acceptedId, 'staff-accepted');
+  const [failed, sentReceipt, repeatedReceipt, sentApproval, repeatedApproval] = env.linePosts('/message/push');
+  assert.deepEqual(failed.json, sentReceipt.json);
+  assert.deepEqual(sentReceipt.json, repeatedReceipt.json);
+  assert.deepEqual(sentApproval.json, repeatedApproval.json);
+  for (const call of [failed, sentReceipt, repeatedReceipt, sentApproval, repeatedApproval]) {
+    assert.equal(call.json.to, testGroup);
+    assert.match(call.json.messages[0].text, /予約番号：SS-20300101-AB2CD3/);
+    assert.ok(call.json.messages[0].text.includes(testAdminBase + '/' + id));
+    assert.doesNotMatch(call.json.messages[0].text, /PRIVATE|private@example/);
+  }
+  for (const call of [failed, sentReceipt, repeatedReceipt]) {
+    assert.equal(call.params.headers['X-Line-Retry-Key'], receipt.retryKey);
+    assert.match(call.json.messages[0].text, /^【テスト】【新規予約受付】[\s\S]*状態：承認待ち\n管理者の承認後に予約が確定します。/);
+  }
+  for (const call of [sentApproval, repeatedApproval]) {
+    assert.equal(call.params.headers['X-Line-Retry-Key'], approval.retryKey);
+    assert.match(call.json.messages[0].text, /^【テスト】【予約確定】[\s\S]*状態：予約確定/);
+  }
+  assert.equal(accepted.size, 2);
+  assert.equal(env.rows('送信ログ').length, 0);
+});
+
+test('signed staff route refuses the production build, routes, channel and conflicting modes', () => {
+  const fixture = setup();
+  const { env, payload, request } = fixture;
+  const receipt = staffBooking(fixture);
+  const productionBuild = setup(undefined, { productionBuild: true });
+  staffBooking(productionBuild);
+  assert.equal(productionBuild.env.doPost(request(receipt)).error, 'GROUP_DELIVERY_DISABLED');
+  assert.equal(env.doPost({ ...request(receipt), sig: 'bad' }).error, 'GROUP_REQUEST_UNAUTHORIZED');
+  for (const invalid of [
+    payload,
+    { ...receipt, recipientKey: payload.recipientKey },
+    { ...receipt, routeVersion: env.ctx.groupNotificationRouteVersion_(group, testAdminBase) },
+    { ...receipt, safeSnapshot: { ...receipt.safeSnapshot, number: 'SS-invalid' } },
+    { ...receipt, type: 'REQUEST_REJECTED', eventKey: id + ':REQUEST_REJECTED' }
+  ]) {
+    assert.equal(env.doPost(request(invalid)).error, 'GROUP_ROUTE_UNAVAILABLE');
+  }
+  env.setFetch(() => ({ code: 200, body: { basicId: env.ctx.TEST_ENV.PROD_BASIC_ID } }));
+  assert.equal(env.doPost(request(receipt)).error, 'GROUP_CONFIGURATION_INVALID');
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  assert.equal(env.doPost(request(receipt)).error, 'GROUP_CONFIGURATION_INVALID');
+  env.props.GROUP_NOTIFICATION_TEST = 'OFF';
+  assert.equal(env.doPost(request(receipt)).error, 'GROUP_ROUTE_UNAVAILABLE');
+  assert.equal(env.linePosts('/message/push').length, 0);
+  assert.equal(productionBuild.env.linePosts('/message/push').length, 0);
+});
+
 test('one unscoped route sends every BACK operations event without geographic identifiers', () => {
   const types = ['REQUEST_RECEIVED', 'REQUEST_APPROVED', 'REQUEST_REJECTED', 'REQUEST_EXPIRED', 'RESERVATION_CHANGE_REQUESTED',
     'RESERVATION_CHANGED', 'ADDITIONAL_PAYMENT_REQUESTED', 'ADDITIONAL_PAYMENT_COMPLETED',
@@ -212,6 +302,7 @@ test('successful test sends once per run ID and only to the isolated group', () 
 });
 
 const combinedCases = [
+  { type: 'REQUEST_APPROVED', title: '予約確定', fields: {}, lines: ['状態：予約確定'] },
   { type: 'FLIGHT_REMINDER', title: '搭乗前日', fields: {}, lines: ['状態：搭乗予定'] },
   { type: 'RESERVATION_CHANGE_REQUESTED', title: '予約変更申請', fields: { paymentAmount: '13000' },
     lines: ['追加決済依頼：13,000円', '状態：変更申請確認待ち'] },
@@ -245,6 +336,7 @@ for (const { type, title, fields, lines } of combinedCases) {
     const [row] = env.rows('送信ログ');
     const event = { ...payload, type, eventKey: `${id}:${type}:2030-01-01`,
       safeSnapshot: { ...payload.safeSnapshot, ...fields } };
+    env.props.GROUP_NOTIFICATION_TEST = 'OFF';
     env.props.GROUP_NOTIFICATION_LIVE = 'ON';
     if (type === 'FLIGHT_REMINDER') {
       assert.match(row['イベントID'], /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i);
@@ -264,7 +356,7 @@ for (const { type, title, fields, lines } of combinedCases) {
     assert.equal(liveText[0], `【${title}】`);
     for (const line of lines) assert.ok(liveText.includes(line), line);
 
-    if (type === 'FLIGHT_REMINDER') return;
+    if (type === 'FLIGHT_REMINDER' || type === 'REQUEST_APPROVED') return;
     const amountFields = type === 'RESERVATION_CHANGE_REQUESTED' ? { paymentAmount: '0' } : { refund: null, refundType: fields.refundType };
     assert.equal(env.doPost(request({ ...event, retryKey: crypto.randomUUID(),
       safeSnapshot: { ...payload.safeSnapshot, ...amountFields } })).outcome, 'ACCEPTED');

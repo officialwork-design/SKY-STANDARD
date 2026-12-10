@@ -67,11 +67,31 @@ function testOut_(title, lines) {
 
 function runGroupNotificationTest() {
   assertAdmin_();
-  var info = testGuard_({ needSheet: true, needLine: true });
-  if (!info || typeof info.basicId !== 'string' || !info.basicId.trim()) {
+  if (!groupNotificationTestChannelReady_(true)) {
     throw new Error('テスト用 LINE チャネルのアカウント ID を確認できません。');
   }
   return runGroupNotificationTest_();
+}
+
+/** 署名付きのスタッフ予約通知は、専用テストのビルドにだけルートを持つ。 */
+function groupNotificationTestRoute_(event, adminBase) {
+  var groupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
+  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'OFF' ||
+      !GROUP_LINE_ID_PATTERN.test(groupId) ||
+      getProp_('GROUP_NOTIFICATION_TEST_RECIPIENT_KEY') !== event.recipientKey ||
+      !adminBase.endsWith('/admin/payjp-test/reservation') ||
+      !RESERVATION_ID_V2_PATTERN.test(event.safeSnapshot.number)) return null;
+  return { groupId: groupId, enabled: true, events: ['REQUEST_RECEIVED', 'REQUEST_APPROVED'], scopes: [{}] };
+}
+
+function groupNotificationTestChannelReady_(needSheet) {
+  try {
+    var info = testGuard_({ needSheet: needSheet, needLine: true });
+    return !!info && typeof info.basicId === 'string' && !!info.basicId.trim();
+  } catch (e) {
+    if (needSheet || e instanceof LineApiError) throw e;
+    return false;
+  }
 }
 
 /* ---------- 1. テスト用スプレッドシート ---------- */
