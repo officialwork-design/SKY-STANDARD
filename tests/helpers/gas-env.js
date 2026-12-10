@@ -9,7 +9,7 @@ const path = require('path');
 const vm = require('vm');
 const crypto = require('crypto');
 
-const TEXT_COLS = ['予約ID', 'LINEユーザーID', 'プランID', '時間帯', '搭乗日', '受付ID', '送信ID', '冪等キー', 'イベントID', 'LINEイベントID', '電話番号', 'FAQ ID', 'テンプレートID', '最終イベント日時'];
+const TEXT_COLS = ['予約ID', 'LINEユーザーID', 'プランID', '時間帯', '搭乗日', '受付ID', '送信ID', '冪等キー', 'イベントID', 'LINEイベントID', '電話番号', 'FAQ ID', 'テンプレートID', '最終イベント日時', 'LINEメッセージID', '本文LINEイベントID', '本文LINE受信日時'];
 const GAS_DIR = path.join(__dirname, '..', '..', 'src', 'gas');
 
 /** 実スプレッドシート（2026-10-21 時点）のヘッダーと既存データ */
@@ -191,6 +191,7 @@ function createGasEnv(opts = {}) {
     Date, JSON, Math, Object, Array, String, Number, Error, RegExp, Intl, isFinite, parseInt, parseFloat,
     encodeURIComponent, decodeURIComponent,
     SpreadsheetApp: {
+      flush: () => {},
       getActiveSpreadsheet: () => (opts.noActive ? null : ss), openById: (id) => created[id] || ss,
       create: (title) => newSpreadsheet(title), getUi: () => { throw new Error('no ui'); },
       newConditionalFormatRule: () => {

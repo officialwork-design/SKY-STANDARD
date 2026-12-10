@@ -136,7 +136,7 @@ function faqAnswerMessage_(faq) {
  * 受信テキストへの自動応答メッセージを組み立てる。
  * @return {Object[]} メッセージ配列（最大5件）
  */
-function buildAutoReply_(text, userId) {
+function buildAutoReply_(text, userId, ev) {
   __pendingUserId = userId || null;
   var norm = normalizeText_(text);
   var faqs = loadFaqs_();
@@ -152,7 +152,7 @@ function buildAutoReply_(text, userId) {
   var faq = searchFaq_(norm, faqs, false);
   if (faq) return [faqAnswerMessage_(faq)];
 
-  return buildUnmatchedReply_(text, userId);
+  return buildUnmatchedReply_(text, userId, ev);
 }
 
 /** インテント別の応答 */
@@ -266,15 +266,24 @@ function buildFaqAnswerById_(id) {
 }
 
 /** 一致なし：担当者へ送るか選択してもらう */
-function buildUnmatchedReply_(text, userId) {
+function buildUnmatchedReply_(text, userId, ev) {
+  var sourceEventId = ev && String(ev.webhookEventId || '');
   if (userId && text) {
-    // 「担当者に送る」用に直前のメッセージを保持。未検証イベントでは応答成功後にのみ保存する
-    __pendingAfterReply = function () {
-      CacheService.getScriptCache().put('last:' + userId, String(text).substring(0, 2000), APP.INQUIRY_STATE_TTL_SEC);
+    var save = function () {
+      withStaffLock_(function () {
+        setInquiryDraft_('INQUIRY_SOURCE:', userId, {
+          text: String(text).substring(0, 2000),
+          eventId: sourceEventId, messageId: ev && staffLineMessageId_(ev.message),
+          receivedAt: ev && staffIso_(ev.timestamp), verified: isVerifiedEvent_()
+        });
+      });
     };
+    if (isVerifiedEvent_()) save();
+    else __pendingAfterReply = save;
   }
   var items = [];
-  if (userId && text) items.push(postbackAction_('担当者に送る', 'a=inq_handoff', '担当者に送る'));
+  var ref = /^[0-9A-Za-z_-]{1,64}$/.test(sourceEventId || '') ? '&e=' + sourceEventId : '';
+  if (userId && text) items.push(postbackAction_('担当者に送る', 'a=inq_handoff' + ref, '担当者に送る'));
   items.push(messageAction_('よくある質問', 'FAQ'));
   items.push(postbackAction_('お問い合わせ', 'a=inq_start', 'お問い合わせ'));
   items.push(messageAction_('予約', '予約'));

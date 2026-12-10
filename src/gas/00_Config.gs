@@ -65,7 +65,7 @@ REQUIRED_COLUMNS[SHEETS.CUSTOMERS] = ['LINEユーザーID', '表示名', '氏名
 REQUIRED_COLUMNS[SHEETS.RESERVATIONS] = ['予約ID', 'LINEユーザーID', 'プランID', 'プラン名', '搭乗日', '時間帯', '人数',
   '金額', '予約状態', '決済状態', '予約サイト管理URL', '最終更新', '集合場所', '注意事項', '最終イベント日時'];
 REQUIRED_COLUMNS[SHEETS.INQUIRIES] = ['受付ID', 'LINEユーザーID', '受付日時', '種別', '内容', '対応状況', '担当者',
-  '回答日時', '備考', '自動返信有効', 'LINEイベントID'];
+  '回答日時', '備考', '自動返信有効', 'LINEイベントID', 'LINEメッセージID', '本文LINEイベントID', '本文署名検証済み', '自動返信版', '本文LINE受信日時'];
 // 自動返信有効・LINEイベントID は末尾に追加（既存列の位置は変えない）。
 // LINEイベントID は同じ Webhook イベントで受付IDを二重発行しないための照合用（12_Operator.gs）
 REQUIRED_COLUMNS[SHEETS.ID_MANAGEMENT] = ['設定キー', '設定値', '分類', '保存先・取扱い', '説明'];
@@ -128,7 +128,7 @@ var LEGACY_SETTING_MAP = {
 
 /** 秘密情報：スクリプトプロパティ（またはリレーの Secret Manager）のみ。シートの値は絶対に使わない */
 var SECRET_KEYS = ['LINE_CHANNEL_ACCESS_TOKEN', 'LINE_CHANNEL_SECRET', 'RELAY_SHARED_SECRET', 'RESERVATION_WEBHOOK_SECRET',
-  'RESERVATION_API_KEY'];
+  'RESERVATION_API_KEY', 'CHAT_API_SECRET', 'GAS_OPERATOR_API_SECRET'];
 
 /** ID管理シートのキャッシュ（実行間で共有。値変更時は invalidateIdCache_ で無効化） */
 var ID_CACHE_KEY = 'idcfg:v1';
@@ -140,6 +140,8 @@ var PROP_KEYS = {
   CHANNEL_SECRET: 'LINE_CHANNEL_SECRET',
   LOGIN_CHANNEL_ID: 'LINE_LOGIN_CHANNEL_ID',
   RELAY_SHARED_SECRET: 'RELAY_SHARED_SECRET',
+  CHAT_API_SECRET: 'CHAT_API_SECRET',
+  GAS_OPERATOR_API_SECRET: 'GAS_OPERATOR_API_SECRET',
   RESERVATION_WEBHOOK_SECRET: 'RESERVATION_WEBHOOK_SECRET',
   RESERVATION_API_BASE_URL: 'RESERVATION_API_BASE_URL',
   RESERVATION_API_KEY: 'RESERVATION_API_KEY',

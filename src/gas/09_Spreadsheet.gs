@@ -152,7 +152,7 @@ function upsertRow_(sheetName, keyCol, obj) {
  * 文字列として保存する列。先頭に ' を付けて書き込む（表示・getValues では ' は付かない）。
  */
 var TEXT_COLUMNS = ['予約ID', 'LINEユーザーID', 'プランID', '時間帯', '搭乗日', '受付ID', '送信ID', '冪等キー', 'イベントID', 'LINEイベントID',
-  '電話番号', 'FAQ ID', 'テンプレートID', '最終イベント日時'];
+  '電話番号', 'FAQ ID', 'テンプレートID', '最終イベント日時', 'LINEメッセージID', '本文LINEイベントID', '本文LINE受信日時'];
 
 /** 列に応じて書き込み値を整える */
 function cellValue_(col, v) {
@@ -232,5 +232,5 @@ function nextId_(prefix, sheetName, idCol) {
       if (n > max) max = n;
     }
   });
-  return head + ('000' + (max + 1)).slice(-4);
+  return head + String(max + 1).padStart(4, '0');
 }
