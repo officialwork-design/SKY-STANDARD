@@ -47,10 +47,11 @@ function testGuard_(opts) {
   }
   if (opts.needSheet && !ssId) throw new Error('先に testSetup を実行してください。');
   if (opts.needLine) {
-    if (!getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN)) {
+    var token = opts.token === undefined ? getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN) : opts.token;
+    if (!token) {
       throw new Error('スクリプトプロパティ LINE_CHANNEL_ACCESS_TOKEN（テスト用チャネル）を設定してください。');
     }
-    var info = lineFetch_('get', '/v2/bot/info').body;
+    var info = lineFetch_('get', '/v2/bot/info', undefined, { token: token }).body;
     if (String(info.basicId) === TEST_ENV.PROD_BASIC_ID) {
       throw new Error('このトークンは本番の公式アカウント（' + TEST_ENV.PROD_BASIC_ID + '）のものです。テスト用チャネルのトークンに替えてください。');
     }
@@ -67,11 +68,32 @@ function testOut_(title, lines) {
 
 function runGroupNotificationTest() {
   assertAdmin_();
-  var info = testGuard_({ needSheet: true, needLine: true });
-  if (!info || typeof info.basicId !== 'string' || !info.basicId.trim()) {
+  var token = getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN);
+  if (!groupNotificationTestChannelReady_(token, true)) {
     throw new Error('テスト用 LINE チャネルのアカウント ID を確認できません。');
   }
-  return runGroupNotificationTest_();
+  return runGroupNotificationTest_(token);
+}
+
+/** 署名付きのスタッフ予約通知は、専用テストのビルドにだけルートを持つ。 */
+function groupNotificationTestRoute_(event, adminBase, groupId) {
+  if (event.safeSnapshot.test !== true) return null;
+  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'OFF' ||
+      !GROUP_LINE_ID_PATTERN.test(groupId) ||
+      getProp_('GROUP_NOTIFICATION_TEST_RECIPIENT_KEY') !== event.recipientKey ||
+      !adminBase.endsWith('/admin/payjp-test/reservation') ||
+      !RESERVATION_ID_V2_PATTERN.test(event.safeSnapshot.number)) return null;
+  return { groupId: groupId, enabled: true, events: ['REQUEST_RECEIVED', 'REQUEST_APPROVED'], scopes: [{}] };
+}
+
+function groupNotificationTestChannelReady_(token, needSheet) {
+  try {
+    var info = testGuard_({ needSheet: needSheet, needLine: true, token: token });
+    return !!info && typeof info.basicId === 'string' && !!info.basicId.trim();
+  } catch (e) {
+    if (needSheet || e instanceof LineApiError) throw e;
+    return false;
+  }
 }
 
 /* ---------- 1. テスト用スプレッドシート ---------- */

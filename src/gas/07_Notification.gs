@@ -231,9 +231,10 @@ function deliver_(sendId, row, n, retryCount, firstAttempt) {
   var retryAfterMs = null;
   var common = isCommonDelivery_(n.idempotencyKey);
   var messages = common ? n.messages : null;
+  var token = n.groupTest ? getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN) : undefined;
   if (!n.userId) {
     result = SEND_RESULT.NO_TARGET;
-  } else if (n.groupTest && !groupTestTargetAllowed_(n.userId, n.groupTest)) {
+  } else if (n.groupTest && !groupTestTargetAllowed_(n.userId, n.groupTest, token)) {
     result = SEND_RESULT.NO_TARGET;
     error = 'テスト通知の宛先またはチャネルが無効';
   } else if (!n.groupTest && !isPushAllowed_(n.userId)) {
@@ -258,7 +259,7 @@ function deliver_(sendId, row, n, retryCount, firstAttempt) {
   }
   if (!result) {
     try {
-      pushMessage_(n.userId, messages, deterministicUuid_(n.idempotencyKey), !!n.groupTest);
+      pushMessage_(n.userId, messages, deterministicUuid_(n.idempotencyKey), !!n.groupTest, token);
       result = SEND_RESULT.SUCCESS;
     } catch (e) {
       error = e.message || String(e);
