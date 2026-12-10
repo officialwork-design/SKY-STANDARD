@@ -18,12 +18,14 @@
 | kind / op | 本文の追加フィールド | 成功応答の追加フィールド |
 |---|---|---|
 | `chat_api / list_conversations` | `actor`, `limit?`, `cursor?` | `result: "ok"`, `degraded`, `conversations`, `nextCursor` |
-| `chat_api / get_messages` | `actor`, `lineUserId`, `limit?`, `before?`, `inquiryId?` | `result: "ok"`, `lineUserId`, `messages`, `hasMore`, `nextCursor` |
-| `chat_api / send_reply` | `actor`, `lineUserId`, `text`, `idempotencyKey` | `result: "sent"`, `message`, `lineMessageIds`, `replayed`, `resent` |
+| `chat_api / get_messages` | `actor`, `lineUserId`, `limit?`, `before?`, `inquiryId?` | `result: "ok"`, `lineUserId`, `messages`, `hasMore`, `nextCursor`, `replyContext` |
+| `chat_api / send_reply` | `actor`, `lineUserId`, `inquiryId`, `expectedUpdatedAt`, `replyToMessageId`, `text`, `idempotencyKey` | `result: "sent"`, `message`, `lineMessageIds`, `replayed`, `resent` |
 | `operator_state / get` | `lineUserId` | `result: "ok"`, `state` |
 | `operator_state / set` | `lineUserId`, `actor`, `mode: "auto" \| "operator"`, `ifStateToken`, `reason?`（200文字まで） | `result: "changed" \| "unchanged"`, `state` |
 
 `conversations` の各要素は `lineUserId, displayName, blocked, lastMessageAt, lastDirection, lastSummary, lastStatus, unansweredCount, messageCount, mode, inquiryId, inquiryStatus`。顧客単位でまとめ、一覧の表示には判定行の案件を優先する。受付行から履歴を参照するため、受付を経由していない通常の Bot 会話は対象外。
+
+`replyContext` は `{ inquiryId, expectedUpdatedAt, replyToMessageId }`。顧客単位で取得した場合は自動返信の判定行の案件を返し、案件指定で取得した場合は指定案件を返す。対象案件がなければ `null`。WEB は返信を書き始めた時点の3項目を下書きと一緒に保持し、ブラウザーから管理 API を経由して署名付き `send_reply` にそのまま渡す。画面の自動更新や送信直前の再取得で下書きの返信対象を置き換えない。会話画面の判定行が変わった場合や案件の版・返信対象が変わった場合は `conflict` を返す。3項目を送らない旧クライアントには `bad_request` を返す。WEB と GAS の反映は合わせて行う。
 
 `messages` の各要素は `messageId, direction, type, text, at, status, verified, actor, inquiryId, errorCode, updatedAt`。受信の `status` は `received` または `received_unverified`、送信は `pending / sent / failed / unknown`。追加フィールドは `lineMessageId, lineMessageIds, webhookEventId, contentWebhookEventId, replyToMessageId, channel, sentAt, externalRoute, senderIdentification, recordedBy, recordedAt`。内部の `messageId` は操作対象を示す安定 ID。受付本文の ID は `receipt:<受付ID>` で、LINE が付与した ID は別フィールドに入る。従来の案件行で根拠のない ID と署名検証状態は `null`。
 
@@ -41,20 +43,21 @@
 | `get_inquiry` | `limit?`, `before?` | `result: "ok"`, `inquiry`, `events`, `nextCursor` |
 | `assign_inquiry` | `assigneeId`（解除は `null`） | `result: "changed" \| "unchanged"`, `inquiry` |
 | `complete_inquiry` | 共通フィールドのみ | `result: "changed"`, `inquiry` |
-| `send_reply` | `replyToMessageId`, `text`, `idempotencyKey` | 旧 WEB と同じ |
+| `send_reply` | `replyToMessageId`, `text`, `idempotencyKey` | WEB 会話画面と同じ |
 | `record_external_reply` | `replyToMessageId`, `externalRoute?: "official_account_manager" \| "other"`, `text?`, `sentAt?`（分かる場合の ISO 8601） | `result: "changed"`, `inquiry` |
 | `reconcile_reply` | `replyMessageId`, `outcome: "sent" \| "failed"`, `sentAt?`（送信時刻を確認できた場合のみ） | `result: "changed"`, `inquiry`, `message` |
 
 `inquiry` は `inquiryId, lineUserId, receivedAt, category, assigneeId, legacyAssignee, status, completedBy, completedAt, lastReplyBy, lastReplyAt, replyToMessageId, unansweredCount, expectedUpdatedAt`。状態は `UNHANDLED / IN_PROGRESS / RESOLVED / CANCELLED`。完了後、Bot が停止中に署名検証済みの新着を受信すると再開し、元の完了は履歴に残る。Bot 再開後は通常の自動応答・新規受付の経路を使う。
 
-`events` には `intake / inbound / assignment / completion / reply / external_reply` が入る。共通項目は `id, type, inquiryId, lineUserId, actor, at`。担当変更では `from / to` と `fromStatus / toStatus`、手入力からの移行時は `fromLegacyAssignee` も入る。完了では `actor / at` が完了者と完了日時。WEB 返信は `actor` が送信したスタッフ、`sentAt` が LINE の初回受付成功を GAS が観測した時刻。初回結果不明の後に LINE の重複受付 ID で成功を確認できても、初回の正確な送信日時が分からない場合は `sentAt: null`。旧 UI 用の `message.at` はその場合に記録時刻を返す。照合を記録したスタッフは `reconciledBy` に入る。
+`events` には `intake / inbound / assignment / completion / reply / external_reply` が入る。共通項目は `id, type, inquiryId, lineUserId, actor, at`。受付本文の `at` は GAS の受付保存時刻で、`receivedAt` は本文の LINE イベント時刻。受信メッセージの表示と返信対象の順序には LINE イベント時刻を使い、旧データなどで取得できない場合は保存時刻を使う。担当変更では `from / to` と `fromStatus / toStatus`、手入力からの移行時は `fromLegacyAssignee` も入る。完了では `actor / at` が完了者と完了日時。WEB 返信は `actor` が送信したスタッフ、`sentAt` が LINE の初回受付成功を GAS が観測した時刻。初回結果不明の後に LINE の重複受付 ID で成功を確認できても、初回の正確な送信日時が分からない場合は `sentAt: null`。返信の表示・集計順には `sentAt` を優先し、時刻不明時はイベントの記録時刻を使う。最終返信の時刻が不明でも `lastReplyBy` に元の返信者を反映し、`lastReplyAt` は `null` とする。照合を記録したスタッフは `reconciledBy` に入る。
 
 ## 返信・運用
 
-- 旧形式の `send_reply` は自動返信の判定行とその最新受信を対象にする。新版 WEB は `inquiryId`・`expectedUpdatedAt`・`replyToMessageId` をまとめて送り、表示中の受付を指定する。未割当の案件から返信すると送信予約時に自分の担当になる。割当済みなら担当本人が返信または完了する。
+- 未割当の案件から返信すると送信予約時に自分の担当になる。割当済みなら担当本人が返信または完了する。
 - 同じ受信への WEB 返信は1件まで。送信権を台帳に確保してから LINE を呼ぶ。同じユーザーの送信結果が未確定の間は、別のキーによる返信・担当変更・完了・Bot モード切替を止める。
-- 同じ送信の再試行には同じ `idempotencyKey`（16〜64 文字の英数・`_`・`-`）を使う。記録済みの本文・認証済みスタッフ・対象が一致する場合だけ同じ操作を再利用する。GAS が送信中に中断した場合は最大7分の送信予約期限を待つ。結果が不明な場合は初回予約から23時間以内に限り同じ LINE retry key で送信結果を確認できる。LINE の受付リクエスト ID がない 409 は不明のまま扱う。初回で明示的に拒否された場合は `failed` を返し、原因を解消したあと新しいキーで試行できる。
+- 同じ送信の再試行には同じ `idempotencyKey`（16〜64 文字の英数・`_`・`-`）を使う。記録済みの本文・認証済みスタッフ・対象が一致する場合だけ同じ操作を再利用する。GAS が送信中に中断した場合は最大7分の送信予約期限を待つ。結果が不明な場合は初回予約から23時間以内に限り同じ LINE retry key で送信結果を確認できる。LINE の受付リクエスト ID がない 409 は不明のまま扱う。
+- 初回の LINE 429 は `result: "failed"`、`error: "line_rate_limited"`、`retryable: true` を返す。LINE の `Retry-After`（指定がなければ1秒）を待つ。待機中の応答には残り時間を `retryAfterMs` で返す。最初の予約から23時間以内に、同じ返信対象・版・本文と同じキーで再試行できる。待機中に案件が変われば `conflict` となる。結果不明のあとに 429 を受けても、それ以前の LINE 受付結果は不明のままなので同じキーを使う。他の確定的な拒否は `failed` を返し、原因を解消したあと新しいキーで試行できる。
 - `reconcile_reply` は WEB で照合権限のあるスタッフに制限し、送信記録を確認できた場合だけ使う。`failed` は未送信を確認した場合に選ぶ。確認不能の間は結果不明を維持する。
-- 外部経路での送信前に案件を取得し、WEB と外部で同時に対応しない。Official Account Manager の送信は GAS が捕捉できないため、確認したスタッフが送信後に `record_external_reply` を使う。イベントには `channel: "external"`、`senderIdentification: "unavailable"`、`actor: null`、`recordedBy`、記録日時 `at`、外部返信日時 `sentAt`（不明なら `null`）を記録する。この操作は LINE を呼び出さない。
+- 外部経路での送信前に案件を取得し、WEB と外部で同時に対応しない。Official Account Manager の送信は GAS が捕捉できないため、確認したスタッフが送信後に `record_external_reply` を使う。新着が入っていた場合は同じ案件の最新版を取得し、送信時に確認した元の `replyToMessageId` を指定する。指定した受信が同じ受付に属することを検証し、後から届いた受信は未回答のまま残す。イベントには `channel: "external"`、`senderIdentification: "unavailable"`、`actor: null`、`recordedBy`、記録日時 `at`、外部返信日時 `sentAt`（不明なら `null`）を記録する。この操作は LINE を呼び出さない。
 - 既存の「問い合わせ管理」行と受付IDを使い、WEB で行う担当・返信・完了の正本は GAS の「問い合わせ対応履歴」に置く。「担当者」「回答日時」等の手入力値は旧データとして参照され、旧担当名からスタッフ ID を推定しない。案件制御は WEB 経由で行い、履歴シートはスタッフが手編集しない。WEB の権限判定が終わるまで両 API の共有秘密は配備しない。
-- 「問い合わせ管理」の `LINEイベントID` は受付を発生させたイベントを指す。「担当者に送る」では、参照した本文メッセージのイベント ID と LINE メッセージ ID を別列に保存する。自動返信停止中に受信した本文を WEB に載せるには署名検証済みリレーが必要。直接受信された停止中イベントは従来どおり件数と最終受信時刻だけを記録する。
+- 「問い合わせ管理」の `LINEイベントID` は受付を発生させたイベントを指す。本文の LINE イベント時刻は `本文LINE受信日時` 列に保存する。「担当者に送る」では、参照した本文メッセージのイベント ID、LINE メッセージ ID、イベント時刻を使う。自動返信停止中に受信した本文を WEB に載せるには署名検証済みリレーが必要。直接受信された停止中イベントは従来どおり件数と最終受信時刻だけを記録する。

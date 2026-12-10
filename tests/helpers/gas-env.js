@@ -9,7 +9,7 @@ const path = require('path');
 const vm = require('vm');
 const crypto = require('crypto');
 
-const TEXT_COLS = ['予約ID', 'LINEユーザーID', 'プランID', '時間帯', '搭乗日', '受付ID', '送信ID', '冪等キー', 'イベントID', 'LINEイベントID', '電話番号', 'FAQ ID', 'テンプレートID', '最終イベント日時', 'LINEメッセージID', '本文LINEイベントID'];
+const TEXT_COLS = ['予約ID', 'LINEユーザーID', 'プランID', '時間帯', '搭乗日', '受付ID', '送信ID', '冪等キー', 'イベントID', 'LINEイベントID', '電話番号', 'FAQ ID', 'テンプレートID', '最終イベント日時', 'LINEメッセージID', '本文LINEイベントID', '本文LINE受信日時'];
 const GAS_DIR = path.join(__dirname, '..', '..', 'src', 'gas');
 
 /** 実スプレッドシート（2026-10-21 時点）のヘッダーと既存データ */

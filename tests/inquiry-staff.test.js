@@ -100,7 +100,7 @@ test('WEB 互換の署名検証と自動返信切替。古いトークンを拒�
 
 test('受付IDと元の本文メッセージIDを紐づけ、署名付き停止中メッセージだけを履歴化する', () => {
   const env = environment({ seed: false });
-  const original = webhook('message', { message: { type: 'text', id: '90071992547409939999', text: 'ヘリの座席の色は？' } });
+  const original = webhook('message', { timestamp: Date.now() - 10000, message: { type: 'text', id: '90071992547409939999', text: 'ヘリの座席の色は？' } });
   const action = webhook('postback', { postback: { data: 'a=inq_handoff' } });
   receive(env, [original, action]);
   const row = env.rows(sheet)[0];
@@ -108,8 +108,9 @@ test('受付IDと元の本文メッセージIDを紐づけ、署名付き停止�
   assert.equal(row['LINEイベントID'], action.webhookEventId);
   assert.equal(row['本文LINEイベントID'], original.webhookEventId);
   assert.equal(row['LINEメッセージID'], original.message.id);
+  assert.equal(row['本文LINE受信日時'], new Date(original.timestamp).toISOString());
   assert.equal(row['自動返信有効'], false);
-  const extra = webhook('message', { timestamp: Date.now() + 1000, message: { type: 'text', id: '222222222222222222', text: '追加情報' } });
+  const extra = webhook('message', { timestamp: original.timestamp + 1000, message: { type: 'text', id: '222222222222222222', text: '追加情報' } });
   receive(env, [extra, { ...extra, webhookEventId: randomBytes(13).toString('hex').toUpperCase() }]);
   receive(env, [webhook('message', { message: { type: 'text', id: '333333333333333333', text: '未検証本文' } })], false);
   const data = chat(env, 'get_messages', { limit: 1 });
@@ -117,9 +118,29 @@ test('受付IDと元の本文メッセージIDを紐づけ、署名付き停止�
   assert.equal(data.messages[0].text, '追加情報');
   assert.equal(data.messages[0].inquiryId, inquiryId);
   assert.equal(data.messages[0].verified, true);
-  assert.equal(chat(env, 'get_messages', { before: data.nextCursor }).messages[0].lineMessageId, original.message.id);
-  assert.equal(inquiry(env, inquiryId).events.length, 2);
+  const intake = chat(env, 'get_messages', { before: data.nextCursor }).messages[0];
+  assert.equal(intake.lineMessageId, original.message.id);
+  assert.equal(intake.at, new Date(original.timestamp).toISOString());
+  const detail = inquiry(env, inquiryId);
+  assert.ok(Date.parse(detail.inquiry.receivedAt) > extra.timestamp);
+  assert.equal(detail.inquiry.replyToMessageId, data.messages[0].messageId);
+  assert.equal(detail.events.length, 2);
   assert.equal(env.linePosts('/v2/bot/message/reply').length, 2);
+});
+
+test('入力待ちから直接受け付けた本文にも LINE イベント時刻を使う', () => {
+  const env = environment({ seed: false });
+  const start = webhook('postback', { postback: { data: 'a=inq_operator' } });
+  const text = webhook('message', {
+    timestamp: start.timestamp - 10000, message: { type: 'text', id: '1', text: '担当者への質問' }
+  });
+  receive(env, [start, text]);
+  const row = env.rows(sheet)[0];
+  const detail = inquiry(env, row['受付ID']);
+  assert.equal(row['本文LINE受信日時'], new Date(text.timestamp).toISOString());
+  assert.equal(detail.events[0].receivedAt, new Date(text.timestamp).toISOString());
+  assert.equal(detail.events[0].at, detail.inquiry.receivedAt);
+  assert.ok(Date.parse(detail.inquiry.receivedAt) > text.timestamp);
 });
 
 test('担当取得、送信中の別スタッフ操作、冪等再送、引き継ぎ、完了と完了後新着', () => {
@@ -163,9 +184,9 @@ test('担当取得、送信中の別スタッフ操作、冪等再送、引き�
   assert.equal(reopened.unansweredCount, 1);
 });
 
-test('旧 WEB の返信入力で取得し、受付結果不明は同じ LINE retry key だけで復旧する', () => {
+test('会話画面の返信対象を使い、受付結果不明は同じ LINE retry key だけで復旧する', () => {
   const env = environment();
-  const args = { text: 'ご連絡ありがとうございます', idempotencyKey: 'idem_legacy_1111111111' };
+  const args = replyArgs(chat(env, 'get_messages').replyContext);
   let attempt = 0;
   env.setFetch(() => {
     attempt++;
@@ -175,16 +196,22 @@ test('旧 WEB の返信入力で取得し、受付結果不明は同じ LINE ret
   });
   const first = chat(env, 'send_reply', args);
   assert.equal(first.result, 'unknown');
-  assert.equal(chat(env, 'send_reply', { ...args, idempotencyKey: 'idem_other_2222222222' }).error, 'in_progress');
+  assert.equal(chat(env, 'send_reply', {
+    ...replyArgs(chat(env, 'get_messages').replyContext), idempotencyKey: 'idem_other_2222222222'
+  }).error, 'in_progress');
   assert.equal(chat(env, 'send_reply', args).result, 'unknown');
   const recovered = chat(env, 'send_reply', args);
   assert.equal(recovered.result, 'sent');
   assert.equal(recovered.resent, true);
   assert.equal(recovered.message.sentAt, null);
+  const answered = inquiry(env).inquiry;
+  assert.equal(answered.lastReplyBy, 'staff-a');
+  assert.equal(answered.lastReplyAt, null);
+  assert.equal(answered.unansweredCount, 0);
   const keys = env.linePosts('/v2/bot/message/push').map((call) => call.params.headers['X-Line-Retry-Key']);
   assert.equal(keys.length, 3);
   assert.equal(new Set(keys).size, 1);
-  assert.equal(chat(env, 'send_reply', { ...args, idempotencyKey: 'idem_other_2222222222' }).error, 'in_progress');
+  assert.equal(chat(env, 'send_reply', { ...replyArgs(answered), idempotencyKey: 'idem_other_2222222222' }).error, 'conflict');
 });
 
 test('外部返信は送信せず、返信者不明・経路・記録者と日時を区別する', () => {
@@ -205,21 +232,27 @@ test('外部返信は送信せず、返信者不明・経路・記録者と日�
   assert.equal(env.fetchCalls.length, 0);
 });
 
-test('送信結果を手動照合しても元の返信者と照合者を分ける', () => {
+test('送信結果を時刻不明で手動照合しても元の返信者と照合者を分ける', () => {
   const env = environment();
+  const previous = chat(env, 'send_reply', { ...replyArgs(inquiry(env).inquiry), actor: 'staff-b' });
+  assert.equal(previous.result, 'sent');
+  receive(env, [webhook('message', { message: { type: 'text', id: '2', text: '新着' } })]);
+  const transferred = chat(env, 'assign_inquiry', { ...version(inquiry(env).inquiry), assigneeId: 'staff-a' }).inquiry;
   env.setFetch(() => ({ code: 502 }));
-  const sent = chat(env, 'send_reply', replyArgs(inquiry(env).inquiry));
+  const sent = chat(env, 'send_reply', { ...replyArgs(transferred), idempotencyKey: 'idem_2222222222222222' });
   assert.equal(sent.result, 'unknown');
   const item = inquiry(env).inquiry;
+  assert.equal(item.lastReplyBy, 'staff-b');
   const result = chat(env, 'reconcile_reply', {
-    ...version(item), replyMessageId: sent.message.messageId, outcome: 'sent', actor: 'staff-b',
-    sentAt: new Date(Date.now() - 100).toISOString()
+    ...version(item), replyMessageId: sent.message.messageId, outcome: 'sent', actor: 'staff-b'
   });
   assert.equal(result.result, 'changed');
-  const record = inquiry(env).events.find((event) => event.type === 'reply');
+  const record = inquiry(env).events.find((event) => event.id === sent.message.messageId);
   assert.equal(record.actor, 'staff-a');
   assert.equal(record.reconciledBy, 'staff-b');
   assert.equal(result.inquiry.lastReplyBy, 'staff-a');
+  assert.equal(result.inquiry.lastReplyAt, null);
+  assert.equal(result.inquiry.unansweredCount, 0);
 });
 
 test('LINE 受付後の台帳書き込み失敗から、同じ送信予約を使って回復する', () => {
@@ -265,4 +298,76 @@ test('同じ LINE ユーザーに複数の受付があっても案件指定と�
   assert.equal(selected.messages[0].inquiryId, id);
   assert.equal(chat(env, 'send_reply', replyArgs(inquiry(env).inquiry)).message.inquiryId, id);
   assert.equal(inquiry(env, second).inquiry.unansweredCount, 1);
+});
+
+test('WEB 会話画面の下書きは新しい受付に付け替わらない', () => {
+  const env = environment();
+  const opened = chat(env, 'get_messages');
+  assert.equal(opened.replyContext.inquiryId, id);
+  assert.equal(opened.replyContext.replyToMessageId, opened.messages[0].messageId);
+  const args = replyArgs(opened.replyContext);
+  const second = 'INQ-20261210-0002';
+  env.ctx.appendRow_(sheet, {
+    '受付ID': second, 'LINEユーザーID': user, '受付日時': '2026-01-02 00:00:00',
+    '内容': '2件目', '対応状況': '未対応', '自動返信有効': false
+  });
+  assert.equal(chat(env, 'get_messages').replyContext.inquiryId, second);
+  assert.equal(chat(env, 'send_reply', args).error, 'conflict');
+  assert.equal(chat(env, 'send_reply', { text: args.text, idempotencyKey: args.idempotencyKey }).error, 'bad_request');
+  assert.equal(inquiry(env, id).inquiry.unansweredCount, 1);
+  assert.equal(inquiry(env, second).inquiry.unansweredCount, 1);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 0);
+});
+
+test('新着後も同じ受付の元の受信に外部返信を記録できる', () => {
+  const env = environment();
+  const original = inquiry(env).inquiry;
+  receive(env, [webhook('message', { message: { type: 'text', id: '2', text: '新着' } })]);
+  const latest = inquiry(env).inquiry;
+  assert.notEqual(latest.replyToMessageId, original.replyToMessageId);
+  const oldTarget = { replyToMessageId: original.replyToMessageId, externalRoute: 'official_account_manager' };
+  assert.equal(chat(env, 'record_external_reply', { ...version(original), ...oldTarget }).error, 'conflict');
+  assert.equal(chat(env, 'record_external_reply', {
+    ...version(latest), replyToMessageId: 'receipt:INQ-20261210-0002'
+  }).error, 'conflict');
+  const recorded = chat(env, 'record_external_reply', { ...version(latest), ...oldTarget });
+  assert.equal(recorded.result, 'changed');
+  assert.equal(recorded.inquiry.replyToMessageId, latest.replyToMessageId);
+  assert.equal(recorded.inquiry.unansweredCount, 1);
+  const external = inquiry(env).events.find((event) => event.type === 'external_reply');
+  assert.equal(external.replyToMessageId, original.replyToMessageId);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 0);
+});
+
+test('LINE 429 の Retry-After を守り、待機後に同じキーで送信する', () => {
+  const env = environment();
+  let now = Date.now();
+  env.ctx.Date = class extends Date {
+    static now() { return now; }
+  };
+  const args = replyArgs(chat(env, 'get_messages').replyContext);
+  env.setFetch(() => ({ code: 429, headers: { 'Retry-After': '2' } }));
+  const limited = chat(env, 'send_reply', args);
+  assert.equal(limited.error, 'line_rate_limited');
+  assert.equal(limited.retryable, true);
+  assert.equal(limited.retryAfterMs, 2000);
+  now += 1999;
+  assert.equal(chat(env, 'send_reply', args).retryAfterMs, 1);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
+  now++;
+  env.setFetch(() => ({ code: 200 }));
+  assert.equal(chat(env, 'send_reply', args).result, 'sent');
+  const sends = env.linePosts('/v2/bot/message/push');
+  assert.equal(sends.length, 2);
+  assert.equal(sends[0].params.headers['X-Line-Retry-Key'], sends[1].params.headers['X-Line-Retry-Key']);
+});
+
+test('LINE 429 の後に新着が入ると、同じキーでも古い対象には送信しない', () => {
+  const env = environment();
+  const args = replyArgs(chat(env, 'get_messages').replyContext);
+  env.setFetch(() => ({ code: 429, headers: { 'Retry-After': '0' } }));
+  assert.equal(chat(env, 'send_reply', args).error, 'line_rate_limited');
+  receive(env, [webhook('message', { message: { type: 'text', id: '2', text: '新着' } })]);
+  assert.equal(chat(env, 'send_reply', args).error, 'conflict');
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
 });

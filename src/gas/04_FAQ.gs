@@ -273,6 +273,7 @@ function buildUnmatchedReply_(text, userId, ev) {
       CacheService.getScriptCache().put('last:' + userId + ':source', JSON.stringify({
         text: String(text).substring(0, 2000),
         eventId: ev && ev.webhookEventId || '', messageId: ev && staffLineMessageId_(ev.message),
+        receivedAt: ev && staffIso_(ev.timestamp),
         verified: isVerifiedEvent_()
       }), APP.INQUIRY_STATE_TTL_SEC);
     };

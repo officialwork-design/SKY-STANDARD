@@ -6,6 +6,7 @@ var STAFF_EVENTS_SHEET = '問い合わせ対応履歴';
 var STAFF_EVENT_COLUMN = 'イベントJSON';
 var STAFF_SEND_LEASE_MS = 7 * 60 * 1000;
 var STAFF_SEND_RETRY_MS = 23 * 60 * 60 * 1000;
+var STAFF_RATE_LIMIT_DELAY_MS = 1000;
 
 function readStaffEvents_() {
   if (!getSpreadsheet_().getSheetByName(STAFF_EVENTS_SHEET)) return [];
@@ -55,6 +56,7 @@ function staffInquiry_(row, events) {
     status: staffInquiryStatus_(row), completedBy: null, completedAt: null,
     lastReplyBy: null, lastReplyAt: staffIso_(row['回答日時'])
   };
+  var lastReplyOrderAt = item.lastReplyAt;
   events.forEach(function (event) {
     if (event.type === 'assignment' || event.type === 'reply') item.assigneeId = event.to;
     if (event.toStatus) item.status = event.toStatus;
@@ -66,15 +68,19 @@ function staffInquiry_(row, events) {
       item.completedBy = event.actor;
       item.completedAt = event.at;
     }
-    if ((event.type === 'reply' || event.type === 'external_reply') && event.sentAt &&
-        (!item.lastReplyAt || event.sentAt >= item.lastReplyAt)) {
-      item.lastReplyAt = event.sentAt;
-      item.lastReplyBy = event.actor;
+    if ((event.type === 'reply' || event.type === 'external_reply') && event.status === 'sent') {
+      var orderAt = event.sentAt || event.at;
+      if (!lastReplyOrderAt || orderAt >= lastReplyOrderAt) {
+        lastReplyOrderAt = orderAt;
+        item.lastReplyAt = event.sentAt || null;
+        item.lastReplyBy = event.actor;
+      }
     }
   });
   var received = {
     id: 'receipt:' + item.inquiryId, type: 'intake', inquiryId: item.inquiryId, lineUserId: item.lineUserId,
     actor: null, at: item.receivedAt || '1970-01-01T00:00:00.000Z', text: String(row['内容'] || ''),
+    receivedAt: staffIso_(row['本文LINE受信日時']),
     webhookEventId: String(row['LINEイベントID'] || '') || null,
     contentWebhookEventId: String(row['本文LINEイベントID'] || '') || null,
     lineMessageId: String(row['LINEメッセージID'] || '') || null,
@@ -88,7 +94,7 @@ function staffInquiry_(row, events) {
   item.expectedUpdatedAt = staffToken_([item, row[OPERATOR.COL], events.map(function (event) {
     return [event.id, event.status, event.updatedAt];
   })]);
-  return { item: item, intake: received, events: events, row: row };
+  return { item: item, intake: received, inbound: inbound, events: events, row: row };
 }
 
 function staffAnswered_(events, inboundId) {
@@ -204,6 +210,10 @@ function staffConversations_(rowsByUser, entries, customers) {
   });
 }
 
+function staffConversationReplyVersion_(item, state) {
+  return staffToken_(['conversation_reply', item.expectedUpdatedAt, state.stateToken]);
+}
+
 function staffChatRead_(args, rowsByUser, entries) {
   var page;
   if (args.op === 'list_conversations') {
@@ -221,10 +231,17 @@ function staffChatRead_(args, rowsByUser, entries) {
   if (args.op === 'get_messages') {
     var matching = args.inquiryId ? entries.filter(function (entry) { return entry.item.inquiryId === args.inquiryId; }) : entries;
     if (args.inquiryId && !matching.length) return staffError_('conversation_not_found');
+    var state = args.inquiryId ? null : staffOperatorSnapshot_(args.lineUserId, rowsByUser[args.lineUserId]);
+    var activeId = args.inquiryId || state.inquiryId;
+    var active = matching.find(function (entry) { return entry.item.inquiryId === activeId; });
     var messages = [].concat.apply([], matching.map(staffMessages_));
     page = staffPage_(messages, args, args.before, function (m) { return m.at; }, function (m) { return m.messageId; });
+    var replyContext = active ? {
+      inquiryId: active.item.inquiryId, replyToMessageId: active.item.replyToMessageId,
+      expectedUpdatedAt: state ? staffConversationReplyVersion_(active.item, state) : active.item.expectedUpdatedAt
+    } : null;
     return page ? { ok: true, result: 'ok', lineUserId: args.lineUserId, messages: page.items.reverse(),
-      hasMore: page.nextCursor !== null, nextCursor: page.nextCursor } : staffError_('bad_request');
+      hasMore: page.nextCursor !== null, nextCursor: page.nextCursor, replyContext: replyContext } : staffError_('bad_request');
   }
   var entry = entries.find(function (candidate) { return candidate.item.inquiryId === args.inquiryId; });
   if (!entry) return staffError_('conversation_not_found');
@@ -233,6 +250,8 @@ function staffChatRead_(args, rowsByUser, entries) {
     delete copy.__row;
     delete copy.idempotencyKey;
     delete copy.leaseUntil;
+    delete copy.expectedUpdatedAt;
+    delete copy.retryNotBefore;
     return copy;
   });
   page = staffPage_(events, args, args.before, function (event) { return event.at; }, function (event) { return event.id; });
@@ -256,17 +275,22 @@ function staffConflict_(item) {
   return Object.assign(staffError_('conflict'), { inquiry: item });
 }
 
+function staffReplyVersionMatches_(version, item, state) {
+  return version === item.expectedUpdatedAt ||
+    (state.inquiryId === item.inquiryId && version === staffConversationReplyVersion_(item, state));
+}
+
 function staffChatApi_(args) {
   var reads = ['list_conversations', 'get_messages', 'list_inquiries', 'get_inquiry'];
   var writes = ['assign_inquiry', 'complete_inquiry', 'record_external_reply', 'send_reply', 'reconcile_reply'];
   if (reads.indexOf(args.op) < 0 && writes.indexOf(args.op) < 0) return staffError_('bad_request');
   var send = args.op === 'send_reply';
-  var explicit = args.inquiryId !== undefined || args.expectedUpdatedAt !== undefined || args.replyToMessageId !== undefined;
   if ((args.inquiryId !== undefined && (typeof args.inquiryId !== 'string' || !/^INQ-\d{8}-\d{4,}$/.test(args.inquiryId))) ||
       (args.op === 'get_inquiry' && !args.inquiryId) ||
-      (writes.indexOf(args.op) >= 0 && (!send || explicit) &&
+      (writes.indexOf(args.op) >= 0 &&
         (!args.inquiryId || typeof args.expectedUpdatedAt !== 'string' || !/^st_[0-9a-f]{18}$/.test(args.expectedUpdatedAt))) ||
-      (send && (!staffText_(args.text) || typeof args.idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(args.idempotencyKey))) ||
+      (send && (typeof args.replyToMessageId !== 'string' || !args.replyToMessageId ||
+        !staffText_(args.text) || typeof args.idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(args.idempotencyKey))) ||
       (args.op === 'assign_inquiry' && args.assigneeId !== null && !staffActorId_(args.assigneeId)) ||
       (args.op === 'record_external_reply' && ((args.text !== undefined && !staffText_(args.text)) ||
         (args.externalRoute !== undefined && ['official_account_manager', 'other'].indexOf(args.externalRoute) < 0) ||
@@ -281,14 +305,15 @@ function staffChatApi_(args) {
     var entries = staffCases_(rows, events);
     if (reads.indexOf(args.op) >= 0) return staffChatRead_(args, rowsByUser, entries);
     var previous = send && events.find(function (event) { return event.idempotencyKey === args.idempotencyKey; });
-    if (previous) return staffResumeReply_(args, previous);
+    if (previous) return staffResumeReply_(args, previous, rows, entries, events);
     var state = staffOperatorSnapshot_(args.lineUserId, rows);
     var entry = entries.find(function (candidate) {
-      return candidate.item.inquiryId === (args.inquiryId || state.inquiryId);
+      return candidate.item.inquiryId === args.inquiryId;
     });
     if (!entry) return staffError_('conversation_not_found');
     var item = entry.item;
-    if ((!send || explicit) && args.expectedUpdatedAt !== item.expectedUpdatedAt) return staffConflict_(item);
+    if (send ? !staffReplyVersionMatches_(args.expectedUpdatedAt, item, state) :
+        args.expectedUpdatedAt !== item.expectedUpdatedAt) return staffConflict_(item);
     var active = staffActiveSend_(events, args.lineUserId);
     if (args.op === 'reconcile_reply') return staffReconcileReply_(args, entry, active);
     if (active) return staffError_('in_progress', true);
@@ -297,9 +322,8 @@ function staffChatApi_(args) {
     if (args.op === 'assign_inquiry') return staffAssign_(args, entry);
     if (item.assigneeId && item.assigneeId !== args.actor) return staffError_('in_progress');
     if (args.op === 'complete_inquiry') return staffComplete_(args, entry);
-    var target = args.replyToMessageId || item.replyToMessageId;
-    if ((explicit && !args.replyToMessageId) || target !== item.replyToMessageId ||
-        staffAnswered_(entry.events, target)) return explicit ? staffConflict_(item) : staffError_('in_progress');
+    var target = args.replyToMessageId;
+    if (target !== item.replyToMessageId || staffAnswered_(entry.events, target)) return staffConflict_(item);
     if (state.degraded) return staffError_('state_unavailable', true);
     if (state.mode !== 'operator') return staffError_('not_operator_mode');
     if (!isPushAllowed_(args.lineUserId)) return staffError_('user_blocked');
@@ -308,7 +332,7 @@ function staffChatApi_(args) {
   });
   if (!result.delivery) return result;
   try {
-    return staffDeliverReply_(result.delivery, result.resent);
+    return staffDeliverReply_(result.delivery, result.resent, result.previousOutcomeUnknown);
   } catch (e) {
     logWarn_('staff_api.reply_result_not_saved', {});
     return Object.assign(staffReplyResult_(result.delivery, false, result.resent), staffError_('state_unavailable', true));
@@ -338,7 +362,7 @@ function staffComplete_(args, entry) {
 }
 
 function staffRecordExternal_(args, entry) {
-  if (args.replyToMessageId !== entry.item.replyToMessageId) return staffConflict_(entry.item);
+  if (!entry.inbound.some(function (event) { return event.id === args.replyToMessageId; })) return staffConflict_(entry.item);
   var event = newStaffEvent_(entry.item, 'external_reply', null);
   Object.assign(event, {
     channel: 'external', externalRoute: args.externalRoute || 'other',
@@ -354,6 +378,7 @@ function staffReserveReply_(args, entry, target) {
   var event = newStaffEvent_(item, 'reply', args.actor);
   Object.assign(event, {
     channel: 'web', text: args.text, idempotencyKey: args.idempotencyKey,
+    expectedUpdatedAt: args.expectedUpdatedAt,
     replyToMessageId: target, status: 'pending', updatedAt: event.at,
     leaseUntil: Date.now() + STAFF_SEND_LEASE_MS,
     from: item.assigneeId, to: item.assigneeId || args.actor,
@@ -368,36 +393,55 @@ function staffReplyResult_(event, replayed, resent) {
     ok: event.status === 'sent', result: event.status === 'pending' ? 'unknown' : event.status,
     replayed: replayed, resent: resent, message: staffMessage_(event), lineMessageIds: event.lineMessageIds || []
   };
-  if (!result.ok) Object.assign(result, staffError_(event.errorCode || 'in_progress',
-    event.status === 'pending' || (event.status === 'unknown' && Date.now() - Date.parse(event.at) < STAFF_SEND_RETRY_MS)));
+  if (!result.ok) {
+    var withinRetryWindow = Date.now() - Date.parse(event.at) < STAFF_SEND_RETRY_MS;
+    Object.assign(result, staffError_(event.errorCode || 'in_progress',
+      event.status === 'pending' || (withinRetryWindow && (event.status === 'unknown' || event.errorCode === 'line_rate_limited'))));
+    if (result.retryable && event.retryNotBefore > Date.now()) result.retryAfterMs = event.retryNotBefore - Date.now();
+  }
   return result;
 }
 
-function staffResumeReply_(args, event) {
+function staffResumeReply_(args, event, rows, entries, events) {
   if (event.lineUserId !== args.lineUserId || event.actor !== args.actor || event.text !== args.text ||
-      (args.inquiryId !== undefined && event.inquiryId !== args.inquiryId) ||
-      (args.replyToMessageId !== undefined && event.replyToMessageId !== args.replyToMessageId)) {
+      event.inquiryId !== args.inquiryId || event.replyToMessageId !== args.replyToMessageId ||
+      (event.expectedUpdatedAt && event.expectedUpdatedAt !== args.expectedUpdatedAt)) {
     return staffError_('idempotency_key_reused');
   }
-  if (event.status === 'sent' || event.status === 'failed') return staffReplyResult_(event, true, false);
+  var rateLimited = event.status === 'failed' && event.errorCode === 'line_rate_limited';
+  if (event.status === 'sent' || (event.status === 'failed' && !rateLimited)) return staffReplyResult_(event, true, false);
   if (event.leaseUntil > Date.now()) return staffReplyResult_(event, true, false);
   if (Date.now() - Date.parse(event.at) >= STAFF_SEND_RETRY_MS) {
+    if (rateLimited) return staffReplyResult_(event, true, false);
     return Object.assign(staffReplyResult_(event, true, false), staffError_('reconciliation_required'));
   }
-  var rows = inquiryRowsOfUser_(args.lineUserId);
   var state = staffOperatorSnapshot_(args.lineUserId, rows);
-  if (state.degraded || state.mode !== 'operator' || !isPushAllowed_(args.lineUserId) ||
-      !rows.some(function (row) { return row['受付ID'] === event.inquiryId; })) {
+  var entry = entries.find(function (candidate) { return candidate.item.inquiryId === event.inquiryId; });
+  if (rateLimited) {
+    if (!entry) return staffError_('conversation_not_found');
+    // LINE rejected the previous attempt. Check the original snapshot before making a new delivery attempt.
+    var beforeSend = staffInquiry_(entry.row, entry.events.filter(function (candidate) { return candidate.id !== event.id; }));
+    if (!staffReplyVersionMatches_(args.expectedUpdatedAt, beforeSend.item, state)) return staffConflict_(entry.item);
+    if (staffActiveSend_(events, args.lineUserId)) return staffError_('in_progress', true);
+    if (state.degraded) return staffError_('state_unavailable', true);
+    if (state.mode !== 'operator') return staffError_('not_operator_mode');
+    if (!isPushAllowed_(args.lineUserId)) return staffError_('user_blocked');
+    if (!getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN)) return staffError_('not_configured');
+  } else if (state.degraded || state.mode !== 'operator' || !isPushAllowed_(args.lineUserId) ||
+      !entry) {
     return Object.assign(staffReplyResult_(event, true, false), staffError_('reconciliation_required'));
   }
+  if (event.retryNotBefore > Date.now()) return staffReplyResult_(event, true, false);
   event.status = 'pending';
+  event.errorCode = null;
+  event.retryNotBefore = 0;
   event.leaseUntil = Date.now() + STAFF_SEND_LEASE_MS;
   event.updatedAt = new Date().toISOString();
   writeStaffEvent_(event);
-  return { delivery: event, resent: true };
+  return { delivery: event, resent: true, previousOutcomeUnknown: !rateLimited };
 }
 
-function staffDeliverReply_(event, resent) {
+function staffDeliverReply_(event, resent, previousOutcomeUnknown) {
   var outcome;
   try {
     var retryKey = deterministicUuid_('staff-reply:' + event.id);
@@ -409,8 +453,13 @@ function staffDeliverReply_(event, resent) {
       lineMessageIds: messages.map(staffLineMessageId_).filter(Boolean), errorCode: null
     };
   } catch (e) {
-    var rejected = !resent && e instanceof LineApiError && e.status >= 400 && e.status < 500 && e.status !== 409;
-    outcome = { status: rejected ? 'failed' : 'unknown', errorCode: rejected ? 'line_rejected' : 'line_result_unknown' };
+    var rateLimited = e instanceof LineApiError && e.status === 429;
+    var rejected = !previousOutcomeUnknown && e instanceof LineApiError && e.status >= 400 && e.status < 500 && e.status !== 409;
+    outcome = {
+      status: rejected ? 'failed' : 'unknown',
+      errorCode: rejected ? (rateLimited ? 'line_rate_limited' : 'line_rejected') : 'line_result_unknown',
+      retryNotBefore: rateLimited ? Date.now() + (e.retryAfterMs == null ? STAFF_RATE_LIMIT_DELAY_MS : e.retryAfterMs) : 0
+    };
   }
   return withStaffLock_(function () {
     var recorded = readStaffEvents_().find(function (candidate) { return candidate.id === event.id; });
@@ -429,7 +478,7 @@ function staffReconcileReply_(args, entry, active) {
   if (!active || active.inquiryId !== entry.item.inquiryId || active.id !== args.replyMessageId ||
       active.leaseUntil > Date.now()) return staffConflict_(entry.item);
   Object.assign(active, {
-    status: args.outcome, updatedAt: new Date().toISOString(), leaseUntil: 0,
+    status: args.outcome, updatedAt: new Date().toISOString(), leaseUntil: 0, retryNotBefore: 0,
     sentAt: args.sentAt == null ? null : staffIso_(args.sentAt), errorCode: args.outcome === 'failed' ? 'confirmed_not_sent' : null,
     reconciledBy: args.actor
   });

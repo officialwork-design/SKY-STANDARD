@@ -65,7 +65,7 @@ REQUIRED_COLUMNS[SHEETS.CUSTOMERS] = ['LINEユーザーID', '表示名', '氏名
 REQUIRED_COLUMNS[SHEETS.RESERVATIONS] = ['予約ID', 'LINEユーザーID', 'プランID', 'プラン名', '搭乗日', '時間帯', '人数',
   '金額', '予約状態', '決済状態', '予約サイト管理URL', '最終更新', '集合場所', '注意事項', '最終イベント日時'];
 REQUIRED_COLUMNS[SHEETS.INQUIRIES] = ['受付ID', 'LINEユーザーID', '受付日時', '種別', '内容', '対応状況', '担当者',
-  '回答日時', '備考', '自動返信有効', 'LINEイベントID', 'LINEメッセージID', '本文LINEイベントID', '本文署名検証済み', '自動返信版'];
+  '回答日時', '備考', '自動返信有効', 'LINEイベントID', 'LINEメッセージID', '本文LINEイベントID', '本文署名検証済み', '自動返信版', '本文LINE受信日時'];
 // 自動返信有効・LINEイベントID は末尾に追加（既存列の位置は変えない）。
 // LINEイベントID は同じ Webhook イベントで受付IDを二重発行しないための照合用（12_Operator.gs）
 REQUIRED_COLUMNS[SHEETS.ID_MANAGEMENT] = ['設定キー', '設定値', '分類', '保存先・取扱い', '説明'];

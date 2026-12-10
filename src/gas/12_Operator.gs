@@ -311,6 +311,7 @@ function handoffToOperator_(ev, userId, o) {
         'LINEイベントID': eventId,
         'LINEメッセージID': o.source ? (o.source.messageId || '') : staffLineMessageId_(ev.message),
         '本文LINEイベントID': o.source ? (o.source.eventId || '') : eventId,
+        '本文LINE受信日時': o.source ? (o.source.receivedAt || '') : (ev.type === 'message' && staffIso_(ev.timestamp) || ''),
         '本文署名検証済み': o.source ? (o.source.verified === true) : isVerifiedEvent_()
       };
       row[OPERATOR.COL] = false;
