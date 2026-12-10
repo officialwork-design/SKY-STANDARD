@@ -144,7 +144,7 @@ function runScenario() {
     ['受付IDを発行しない', () => inq().length === nInq0]]);
   send('「チャーター見積」', tap('a=inq_cat&c=4'), [['入力項目を案内', has(/出発地|目的地|人数/)]]);
   const charterEvt = say('11/20 14時 東京ヘリポート→箱根 3名 記念日');
-  const charter = send('見積内容を送信', charterEvt, [['受付IDを案内', has(/INQ-\d{8}-\d{4}/)],
+  send('見積内容を送信', charterEvt, [['台帳で受付IDを発行', () => /^INQ-\d{8}-\d{4,}$/.test(lastInq()['受付ID'])],
     ['料金を確約しない', (r) => !/\d+円/.test(r.text)], ['問い合わせ管理に保存（未対応・自動返信有効=FALSE）', () => lastInq()['対応状況'] === '未対応' && lastInq()['自動返信有効'] === false],
     ['運営に通知（メール）', () => e.mails.length >= 1]]);
 
@@ -163,20 +163,20 @@ function runScenario() {
     [['受付IDを重複発行しない', () => inq().length === n1], ['返信しない', silent]]);
 
   section = '6. 自動返信の再開（担当者がシートで TRUE）';
-  const id = (charter.text.match(/INQ-\d{8}-\d{4}/) || [''])[0];
+  const id = lastInq()['受付ID'];
   run("(function(){var r=findRow_(SHEETS.INQUIRIES,'受付ID','" + id + "');var p={};p[OPERATOR.COL]=true;updateRow_(SHEETS.INQUIRIES,r.__row,p);})()");
   send('TRUE にした後「FAQ」を送信', say('FAQ'), [['自動返信が再開', (r) => r.replied]]);
 
   section = '7. その他・オペレーターに相談';
   send('「お問い合わせ」→「その他」', (send('「お問い合わせ」をタップ', tap('a=inq_start')), tap('a=inq_cat&c=5')), [['内容の入力を案内', (r) => r.replied]]);
-  send('内容を送信', say('団体での利用は可能ですか'), [['受付IDを案内', has(/INQ-\d{8}-\d{4}/)], ['自動返信停止', () => lastInq()['自動返信有効'] === false]]);
+  send('内容を送信', say('団体での利用は可能ですか'), [['台帳で受付IDを発行', () => /^INQ-\d{8}-\d{4,}$/.test(lastInq()['受付ID'])], ['自動返信停止', () => lastInq()['自動返信有効'] === false]]);
   run("(function(){readRows_(SHEETS.INQUIRIES).forEach(function(r){var p={};p[OPERATOR.COL]=true;updateRow_(SHEETS.INQUIRIES,r.__row,p);});})()");
   send('「オペレーターに相談」', (send('「お問い合わせ」をタップ', tap('a=inq_start')), tap('a=inq_operator')), [['相談内容の入力を案内', (r) => r.replied]]);
-  send('相談内容を送信', say('担当の方と話したいです'), [['受付IDを案内', has(/INQ-\d{8}-\d{4}/)], ['自動返信停止', () => lastInq()['自動返信有効'] === false]]);
+  send('相談内容を送信', say('担当の方と話したいです'), [['台帳で受付IDを発行', () => /^INQ-\d{8}-\d{4,}$/.test(lastInq()['受付ID'])], ['自動返信停止', () => lastInq()['自動返信有効'] === false]]);
   run("(function(){readRows_(SHEETS.INQUIRIES).forEach(function(r){var p={};p[OPERATOR.COL]=true;updateRow_(SHEETS.INQUIRIES,r.__row,p);})})()");
   send('予約カードの「オペレーターに相談」', (send('「予約確認」をタップ', tap('a=rsv_start')), send(RID_A, say(RID_A), []), tap('a=inq_operator&rid=' + encodeURIComponent(RID_A))),
     [['相談内容の入力を案内', (r) => r.replied]]);
-  send('相談内容を送信', say('日程を変えたいです'), [['受付IDを案内', has(/INQ-\d{8}-\d{4}/)], ['予約IDを添えて保存（本人確認済み）', () => /TEST-20261106-A1B2C3/.test(lastInq()['内容'] + lastInq()['備考']) && /本人確認済み/.test(lastInq()['内容'] + lastInq()['備考'])]]);
+  send('相談内容を送信', say('日程を変えたいです'), [['台帳で受付IDを発行', () => /^INQ-\d{8}-\d{4,}$/.test(lastInq()['受付ID'])], ['予約IDを添えて保存（本人確認済み）', () => /TEST-20261106-A1B2C3/.test(lastInq()['内容'] + lastInq()['備考']) && /本人確認済み/.test(lastInq()['内容'] + lastInq()['備考'])]]);
   run("(function(){readRows_(SHEETS.INQUIRIES).forEach(function(r){var p={};p[OPERATOR.COL]=true;updateRow_(SHEETS.INQUIRIES,r.__row,p);})})()");
 
   section = '8. グループでは予約内容を出さない';

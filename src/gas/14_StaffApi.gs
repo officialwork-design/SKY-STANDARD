@@ -122,9 +122,11 @@ function staffOperatorApi_(args) {
     var patch = { '自動返信版': Utilities.getUuid() };
     patch[OPERATOR.COL] = args.mode === 'auto';
     updateRow_(SHEETS.INQUIRIES, row.__row, patch);
+    SpreadsheetApp.flush();
     row[OPERATOR.COL] = patch[OPERATOR.COL];
     row['自動返信版'] = patch['自動返信版'];
-    syncOperatorState_(args.lineUserId, decideAutoReply_(rows), getOperatorState_(args.lineUserId));
+    try { syncOperatorState_(args.lineUserId, decideAutoReply_(rows), getOperatorState_(args.lineUserId)); }
+    catch (e) { logWarn_('operator.state_save_failed', {}); }
   } else {
     releaseOperatorMode_(args.lineUserId, 'staff_api');
   }

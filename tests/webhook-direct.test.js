@@ -285,7 +285,7 @@ test('応答トークンのない偽造イベントでは問い合わせを保�
   post(e, t);
   const h = postback('a=inq_handoff', { userId: VICTIM });
   delete h.replyToken;
-  e.cache.set('last:' + VICTIM, '本人の文面');
+  e.ctx.setInquiryDraft_('INQUIRY_SOURCE:', VICTIM, { text: '本人の文面' });
   post(e, h);
   assert.equal(e.rows('問い合わせ管理').length, 0);
   assert.equal(e.linePosts('/push').length, 0);
@@ -310,14 +310,15 @@ test('本物のイベントでの定型語・入力取消は入力待ちを解�
   assert.equal(e.ctx.getInquiryState_(USER), null);
 });
 
-test('応答後にシート保存が失敗したら運営に「保存失敗」を通知', () => {
+test('直接応答後に保存できなければ、受付完了として運営通知しない', () => {
   const e = env();
   post(e, postback('a=inq_cat&c=5'));
   const orig = e.sheets['問い合わせ管理'].appendRow;
   e.sheets['問い合わせ管理'].appendRow = () => { throw new Error('Service unavailable'); };
   post(e, text('保存できない問い合わせ'));
   e.sheets['問い合わせ管理'].appendRow = orig;
-  assert.ok(e.linePosts('/push').some((p) => p.json.to === ADMIN && /保存に失敗/.test(p.json.messages[0].text)));
+  assert.equal(e.linePosts('/push').length, 0);
+  assert.equal(e.rows('問い合わせ管理').length, 0);
 });
 
 test('同時刻に複数の未検証問い合わせを受けても受付IDが重複しない', () => {

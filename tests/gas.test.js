@@ -220,7 +220,7 @@ test('一致しない質問は担当者へ送る導線を出す', () => {
   send(env, textEvent('ペットは同乗できますか'));
   const m = lastReply(env).messages[0];
   assert.match(m.text, /自動ではお答えできない内容/);
-  assert.ok(m.quickReply.items.some((i) => i.action.data === 'a=inq_handoff'));
+  assert.ok(m.quickReply.items.some((i) => i.action.data.startsWith('a=inq_handoff&e=')));
 });
 
 /* ---------- 問い合わせ ---------- */
@@ -662,7 +662,7 @@ test('受付返信に失敗しても運営通知は送られ、Webhook 再送で
   assert.equal(r.ok, true);
   assert.equal(env.rows('問い合わせ管理').length, 1);
   assert.ok(env.linePosts('/push').some((p) => p.json.to === ADMIN));
-  assert.ok(env.linePosts('/push').some((p) => p.json.to === USER));
+  assert.ok(!env.linePosts('/push').some((p) => p.json.to === USER), '結果不明の応答にプッシュを重ねない');
   send(env, ev);
   assert.equal(env.rows('問い合わせ管理').length, 1);
 });

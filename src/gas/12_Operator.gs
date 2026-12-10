@@ -29,7 +29,7 @@
  *   対応状況から TRUE / FALSE を一度だけ書き込んで移行する。
  *
  * ■ 安全性（GAS単体受信＝署名未検証の前提）
- *   - 停止の開始（オペレーターに相談）：先に応答し、LINE が応答を受理した（本物の応答トークン）場合のみ。
+ *   - 停止の開始（オペレーターに相談）：署名検証済み、または LINE が応答トークンを受理した場合のみ。
  *   - 再開：Webhook からは不可。シートを TRUE にするか、管理メニュー（ADMIN_USERS 確認あり）のみ。
  *   - 停止中の未検証イベントは件数と最終受信時刻のみ記録する。
  *     WEB チャット設定時は署名検証済みの新着メッセージを受付IDに紐づける。
@@ -198,23 +198,16 @@ function syncOperatorState_(userId, decision, st) {
 
 /**
  * 停止中の受付IDをシートから取得し、プロパティを合わせる。自動応答なら null を返す。
- * 履歴を保存しない経路では、シートを読めない場合にプロパティの停止情報を使う。
+ * 呼び出し元は同じロック内で読んだ行を渡す。
  */
-function operatorModeForEvent_(userId, archive) {
+function operatorModeForEvent_(userId, rows) {
   var st = getOperatorState_(userId);
-  var rows;
-  try {
-    rows = inquiryRowsOfUser_(userId);
-  } catch (e) {
-    if (archive) throw e;
-    logError_('operator.status_check_failed', e, { id: st && st.id });
-    return st;
-  }
   var decision = decideAutoReply_(rows);
   if (!decision.row && st) {
-    try {
-      if (migrateLegacyOperatorRow_(rows, st)) decision = decideAutoReply_(rows);
-    } catch (e) { logError_('operator.migrate_failed', e, { id: st.id }); }
+    if (migrateLegacyOperatorRow_(rows, st)) {
+      SpreadsheetApp.flush();
+      decision = decideAutoReply_(rows);
+    }
     if (!decision.row && st.id && !rows.some(function (r) { return String(r['受付ID']) === String(st.id); })) {
       // 受付返信後に行の保存に失敗した等で、停止の根拠となる行がない。自動では再開しない（管理メニューで解除）
       logWarn_('operator.inquiry_row_missing', { id: st.id, userId: userId });
@@ -225,24 +218,97 @@ function operatorModeForEvent_(userId, archive) {
   return decision.enabled ? null : { id: String(decision.row['受付ID']), rows: rows };
 }
 
-/** Bot 切替と同じロックで振り分けと履歴保存を確定する。 */
+/** Bot 切替と同じロックで、再配信時も最初の受付先を使う。 */
 function operatorModeForWebhook_(ev, userId) {
-  var archive = ev.type === 'message' && isVerifiedEvent_() && getProp_(PROP_KEYS.CHAT_API_SECRET);
-  var route = function () {
-    var mode = operatorModeForEvent_(userId, archive);
-    if (!mode) return null;
-    if (archive && mode.rows) recordStaffInboundLocked_(ev, userId, mode.id, mode.rows);
-    if (ev.type === 'message' || ev.type === 'postback') {
-      var st = getOperatorState_(userId);
-      if (st && st.id === mode.id) {
-        st.n = (Number(st.n) || 0) + 1;
-        st.last = Date.now();
-        try { setOperatorState_(userId, st); } catch (e) { logError_('operator.state_save_failed', e, { id: st.id }); }
+  return withStaffLock_(function () {
+    var eventId = String(ev.webhookEventId || '');
+    var identity = { webhookEventId: eventId, lineMessageId: staffLineMessageId_(ev.message) };
+    if (ev.type === 'postback') {
+      var action = parseQuery_(ev.postback && ev.postback.data || '');
+      if (action.a === 'inq_handoff') identity.contentWebhookEventId = action.e;
+    }
+    var message = canArchiveInquiryInbound_(ev);
+    var rows;
+    try { rows = inquiryRowsOfUser_(userId); }
+    catch (e) {
+      logError_('operator.status_check_failed', e);
+      var fallback = !isVerifiedEvent_() && getOperatorState_(userId);
+      if (fallback) return fallback;
+      throw e;
+    }
+    var props = PropertiesService.getScriptProperties();
+    var intakeKey = inquiryIntakeKey_(ev, userId);
+    var accepted = (eventId || identity.lineMessageId) && rows.find(function (row) {
+      return sameStaffInbound_(staffIntakeIdentity_(row), identity);
+    });
+    if (accepted) {
+      if (intakeKey) clearInquiryRoute_(props, intakeKey);
+      return { id: String(accepted['受付ID']), replayed: true };
+    }
+    var intake = intakeKey && props.getProperty(intakeKey);
+    if (intake) return { intake: JSON.parse(intake) };
+
+    var key = 'INQUIRY_ROUTE:' + eventId;
+    var pinned = message && props.getProperty(key);
+    var history = message ? readStaffEvents_() : [];
+    var saved = history.find(function (event) {
+      return event.type === 'inbound' && event.lineUserId === userId && sameStaffInbound_(event, identity);
+    });
+    if (saved) {
+      if (pinned) clearInquiryRoute_(props, key);
+      return { id: saved.inquiryId, replayed: true };
+    }
+    var mode = pinned ? { id: pinned, rows: rows } : operatorModeForEvent_(userId, rows);
+    var botEvent = intakeKey && ['message', 'postback'].indexOf(ev.type) >= 0;
+    var previous = botEvent && getInquiryDraft_('INQUIRY_BOT_EVENT:', eventId);
+    if (previous === 'done' || (previous === 'auto' && mode && !pinned)) return { replayed: true };
+    if (!mode) {
+      if (botEvent) {
+        if (!previous) setInquiryBotEvent_(eventId, 'auto');
+        __inquiryBotEvent = eventId;
       }
+      return null;
+    }
+    if (message && (pinned || getProp_(PROP_KEYS.CHAT_API_SECRET))) {
+      if (!mode.id) throw new Error('Inbound inquiry unavailable');
+      archiveOperatorInboundLocked_(ev, userId, { id: mode.id, rows: mode.rows || rows }, history, props, key);
+    } else if (botEvent) {
+      setInquiryBotEvent_(eventId, 'done');
+    }
+    if (ev.type === 'message' || ev.type === 'postback') {
+      try {
+        var st = getOperatorState_(userId);
+        if (st && st.id === mode.id) {
+          st.n = (Number(st.n) || 0) + 1;
+          st.last = Date.now();
+          setOperatorState_(userId, st);
+        }
+      } catch (e) { logWarn_('operator.suppressed_count_not_saved', {}); }
     }
     return mode;
-  };
-  return archive ? withStaffLock_(route) : route();
+  });
+}
+
+function setInquiryBotEvent_(eventId, state) {
+  setInquiryDraft_('INQUIRY_BOT_EVENT:', eventId, state, MAX_EVENT_AGE_MS + APP.MAX_CLOCK_SKEW_MS);
+}
+
+function canArchiveInquiryInbound_(ev) {
+  return ev.type === 'message' && isVerifiedEvent_() &&
+    /^[0-9A-Z]{26}$/.test(ev.webhookEventId) && staffLineMessageId_(ev.message);
+}
+
+function archiveOperatorInboundLocked_(ev, userId, mode, history, props, key) {
+  try { props.setProperty(key, mode.id); }
+  catch (e) { logWarn_('operator.route_checkpoint_failed', {}); }
+  recordStaffInboundLocked_(ev, userId, mode.id, mode.rows, history);
+  SpreadsheetApp.flush();
+  clearInquiryRoute_(props, key);
+}
+
+function clearInquiryRoute_(props, key) {
+  try { props.deleteProperty(key); }
+  catch (e) { logWarn_('operator.route_cleanup_failed', {}); }
 }
 
 /**
@@ -271,6 +337,11 @@ function handleOperatorModeEvent_(ev, userId, st) {
 
 /* ---------- 共通：問い合わせの受付と有人対応への引き継ぎ ---------- */
 
+function inquiryIntakeKey_(ev, userId) {
+  return isVerifiedEvent_() && /^[0-9A-Za-z_-]{1,64}$/.test(String(ev.webhookEventId || '')) ?
+    'INQUIRY_INTAKE:' + userId + ':' + ev.webhookEventId : null;
+}
+
 /**
  * すべての有人対応（チャーター見積・その他のお問い合わせ・オペレーターに相談・担当者に送る）の共通処理。
  * 受付を発生させたイベントと、参照した本文の識別子をそれぞれ照合する。
@@ -280,111 +351,109 @@ function handleOperatorModeEvent_(ev, userId, st) {
 function handoffToOperator_(ev, userId, o) {
   if (!userId) return replyMessage_(ev.replyToken, buildInquiryCategoryMessage_());
   var eventId = String(ev.webhookEventId || '');
+  var intakeKey = inquiryIntakeKey_(ev, userId);
+  var props = PropertiesService.getScriptProperties();
   var source = o.source || {
     eventId: eventId, messageId: staffLineMessageId_(ev.message),
     receivedAt: ev.type === 'message' ? staffIso_(ev.timestamp) : null, verified: isVerifiedEvent_()
   };
-  var cache = CacheService.getScriptCache();
-  var keys = [eventId, source.eventId].filter(Boolean).map(function (value) {
-    return 'inqevt:' + userId + ':' + value;
-  });
-  if (source.messageId) keys.push('inqmsg:' + userId + ':' + source.messageId);
-  var reservation = withLock_(function () {
-    var existing = findInquiryForMessage_(userId, eventId, source);
-    if (existing) return {
-      id: String(existing['受付ID']), duplicate: true, sameEvent: String(existing['LINEイベントID']) === eventId
-    };
-    for (var i = 0; i < keys.length; i++) {
-      var pending = cache.get(keys[i]);
-      if (pending) return { id: pending, duplicate: true };
+  var verified = isVerifiedEvent_();
+  var reservation = withStaffLock_(function () {
+    var rows = inquiryRowsOfUser_(userId);
+    var pinned = intakeKey && props.getProperty(intakeKey);
+    if (pinned) {
+      o = JSON.parse(pinned);
+      o.content += ev.type === 'message' && ev.message ? ev.message.text || '' : '';
+      source = o.source;
     }
-    var id = reserveInquiryIdLocked_();
-    keys.forEach(function (key) { cache.put(key, id, 600); });
-    return { id: id };
-  });
-  var id = reservation.id;
-  if (reservation.duplicate) {
-    if (reservation.sameEvent) replyMessage_(ev.replyToken, inquiryReceivedText_(id, o.ack));
-    return id;
-  }
-  try {
-    return saveOperatorHandoff_(ev, userId, o, id, eventId, source);
-  } finally {
-    withLock_(function () {
-      keys.forEach(function (key) { if (cache.get(key) === id) cache.remove(key); });
-    });
-  }
-}
-
-function saveOperatorHandoff_(ev, userId, o, id, eventId, source) {
-  traceStage_('問い合わせの受付（' + String(o.category || '').substring(0, 20) + '）', OPLOG.RESULT.STARTED, '');
-  var text = inquiryReceivedText_(id, o.ack);
-  var replyError = null;
-  try {
-    replyMessage_(ev.replyToken, text);
-  } catch (e) {
-    if (!isVerifiedEvent_()) throw e; // 未検証：応答が拒否された＝偽装の可能性。何も記録しない
-    replyError = e;
-  }
-  if (!__replySent && !isVerifiedEvent_()) {
-    logWarn_('operator.unverified_no_reply', {});
-    return null;
-  }
-  clearConversationStates_(userId);
-
-  var profile = getProfile_(userId) || {};
-  var name = profile.displayName ? String(profile.displayName).substring(0, 50) : '';
-  var saved = true, existing;
-  try {
-    withLock_(function () {
-      existing = findInquiryForMessage_(userId, eventId, source);
-      if (existing) return;
-      var row = {
-        '受付ID': id, 'LINEユーザーID': userId, '受付日時': nowString_(), '種別': o.category,
-        '内容': String(o.content || '').substring(0, 5000), '対応状況': '未対応', '担当者': '', '回答日時': '',
-        '備考': [OPERATOR.NOTE_ACTIVE, o.important ? '重要' : '', o.note || '', name ? 'LINE表示名：' + name : '',
-          isVerifiedEvent_() ? '' : 'GAS単体受信（応答トークン確認済み・署名未検証）'].filter(String).join(' / '),
-        'LINEイベントID': eventId,
-        'LINEメッセージID': source.messageId || '',
-        '本文LINEイベントID': source.eventId || '',
-        '本文LINE受信日時': source.receivedAt || '',
-        '本文署名検証済み': source.verified === true
-      };
-      row[OPERATOR.COL] = false;
+    var existing = findInquiryForMessage_(rows, eventId, source);
+    if (existing) return { id: String(existing['受付ID']), duplicate: true };
+    var mode = !pinned && operatorModeForEvent_(userId, rows);
+    if (mode) {
+      if (canArchiveInquiryInbound_(ev) && mode.rows && getProp_(PROP_KEYS.CHAT_API_SECRET)) {
+        // 別の受付が先に確定していたら、切替ロックを解放する前に本文をその受付に保存する。
+        archiveOperatorInboundLocked_(ev, userId, mode, readStaffEvents_(), props, 'INQUIRY_ROUTE:' + eventId);
+      }
+      return null;
+    }
+    traceStage_('問い合わせの受付', OPLOG.RESULT.STARTED, '');
+    if (intakeKey && !pinned) {
+      var checkpoint = Object.assign({}, o, { source: {
+        eventId: source.eventId, messageId: source.messageId, receivedAt: source.receivedAt, verified: source.verified
+      } });
+      if (ev.type === 'message' && ev.message && ev.message.text) {
+        checkpoint.content = String(o.content).slice(0, -ev.message.text.length);
+      }
+      try { props.setProperty(intakeKey, JSON.stringify(checkpoint)); }
+      catch (e) { logWarn_('operator.intake_checkpoint_failed', {}); }
+    }
+    if (!verified) {
+      // 応答トークンを確認するまで未検証の本文は保存しない。
+      replyMessage_(ev.replyToken, inquiryReceivedText_(null, o.ack));
+      if (!__replySent) return null;
+    }
+    var id = nextId_('INQ', SHEETS.INQUIRIES, '受付ID');
+    var profile = getProfile_(userId) || {};
+    var name = profile.displayName ? String(profile.displayName).substring(0, 50) : '';
+    var row = {
+      '受付ID': id, 'LINEユーザーID': userId, '受付日時': nowString_(), '種別': o.category,
+      '内容': String(o.content || '').substring(0, 5000), '対応状況': '未対応', '担当者': '', '回答日時': '',
+      '備考': [OPERATOR.NOTE_ACTIVE, o.important ? '重要' : '', o.note || '', name ? 'LINE表示名：' + name : '',
+        verified ? '' : 'GAS単体受信（応答トークン確認済み・署名未検証）'].filter(String).join(' / '),
+      'LINEイベントID': eventId,
+      'LINEメッセージID': source.messageId || '',
+      '本文LINEイベントID': source.eventId || '',
+      '本文LINE受信日時': source.receivedAt || '',
+      '本文署名検証済み': source.verified === true
+    };
+    row[OPERATOR.COL] = false;
+    try {
       appendRow_(SHEETS.INQUIRIES, row);
       SpreadsheetApp.flush();
-    });
-  } catch (e) {
-    saved = false;
-    logError_('operator.save_failed', e, { id: id }, { cause: CAUSE.INQUIRY_FAILED, result: '保存失敗（受付は返信済み）' });
-    traceStage_('問い合わせ管理への保存', OPLOG.RESULT.ERROR, CAUSE.INQUIRY_FAILED);
-  }
-  if (existing) return String(existing['受付ID']);
-  // 保存に失敗しても停止は記録する（利用者には受付完了を返信済みのため）。
-  // シートに行がない間は自動では再開しない。管理メニューから解除できる。
-  setOperatorState_(userId, { id: id, since: Date.now(), n: 0, by: 'handoff' });
-  logInfo_('operator.started', { id: id, category: o.category, userId: userId, verified: isVerifiedEvent_() });
+    } catch (e) {
+      logError_('operator.save_failed', e, { id: id }, { cause: CAUSE.INQUIRY_FAILED, result: '受付保存失敗' });
+      throw e;
+    }
+    if (intakeKey) clearInquiryRoute_(props, intakeKey);
+    // シートが正本。プロパティと入力待ちの整理は受付を取り消さない。
+    try { setOperatorState_(userId, { id: id, since: Date.now(), n: 0, by: 'handoff' }); }
+    catch (e) { logWarn_('operator.state_save_failed', { id: id }); }
+    try { clearConversationStates_(userId); }
+    catch (e) { logWarn_('operator.conversation_cleanup_failed', { id: id }); }
+    return { id: id };
+  });
+  if (!reservation) return null;
+  var id = reservation.id;
+  if (reservation.duplicate) return id;
 
-  var sent = notifyInquiry_(id, { label: o.category, important: !!o.important },
-    o.content + (saved ? '' : '\n\n【要対応】問い合わせ管理への保存に失敗しました。手動で行を追加するか、管理メニューから自動返信を再開してください。'));
-  if (!sent) {
-    logError_('operator.notify_failed', new Error('問い合わせを運営に通知できませんでした（ADMIN_NOTIFY_TARGET / ADMIN_EMAIL を確認）'), { id: id },
+  if (verified) {
+    var text = inquiryReceivedText_(id, o.ack);
+    try {
+      replyMessage_(ev.replyToken, text);
+    } catch (e) {
+      logError_('operator.reply_failed', e, { id: id });
+      // 応答が確実に拒否された場合だけプッシュに切り替える。
+      if (e instanceof LineApiError && e.status === 400) {
+        try {
+          pushMessage_(userId, text, deterministicUuid_('op-ack:' + id));
+          if (__trace) __trace.replied = true;
+          traceStage_('受付完了のプッシュ通知', OPLOG.RESULT.REPLY_OK, '');
+        }
+        catch (pushError) { logError_('operator.ack_push_failed', pushError, { id: id }); }
+      }
+    }
+  }
+  if (!notifyInquiry_(id, { label: o.category, important: !!o.important }, o.content)) {
+    logError_('operator.notify_failed', new Error('運営通知を送信できませんでした'), { id: id },
       { cause: CAUSE.NOTIFY_FAILED, settingKeys: ['ADMIN_NOTIFY_TARGET', 'ADMIN_EMAIL'], result: '通知なし（受付・保存は完了）' });
     traceStage_('運営への通知', OPLOG.RESULT.ERROR, CAUSE.NOTIFY_FAILED);
-  }
-  if (replyError) {
-    // 署名検証済みイベントで応答に失敗した場合はプッシュで知らせる（受付済みのため再処理させない）
-    logError_('operator.reply_failed', replyError, { id: id });
-    __replySent = true;
-    try { pushMessage_(userId, text, deterministicUuid_('op-ack:' + id)); }
-    catch (e2) { logError_('operator.ack_push_failed', e2, { id: id }); }
   }
   return id;
 }
 
 /** 呼び出し元がロックを保持する。旧行では LINEイベントID も本文 ID の照合に使う。 */
-function findInquiryForMessage_(userId, eventId, source) {
-  return inquiryRowsOfUser_(userId).find(function (row) {
+function findInquiryForMessage_(rows, eventId, source) {
+  return rows.find(function (row) {
     return (eventId && String(row['LINEイベントID']) === eventId) ||
       sameStaffInbound_(staffIntakeIdentity_(row), { lineMessageId: source.messageId, webhookEventId: source.eventId });
   });
@@ -473,14 +542,18 @@ function flagText_(v) {
 
 /** シートの判定に合わせてスクリプトプロパティを修正（旧版の移行を含む）。シートの値は旧版の移行以外変更しない */
 function adminOperatorSync_() {
-  var rep = collectAutoReplyReport_();
+  var rep;
   var n = { created: 0, updated: 0, released: 0, migrated: 0 };
-  withLock_(function () {
+  withStaffLock_(function () {
+    rep = collectAutoReplyReport_();
     var byUser = null;
     rep.mismatch.forEach(function (x) {
       if (x.legacy) {
         byUser = byUser || inquiryRowsByUser_();
-        if (migrateLegacyOperatorRow_(byUser[x.userId] || [], x.state)) n.migrated++;
+        if (migrateLegacyOperatorRow_(byUser[x.userId] || [], x.state)) {
+          SpreadsheetApp.flush();
+          n.migrated++;
+        }
         var d = decideAutoReply_(byUser[x.userId] || []);
         var r = syncOperatorState_(x.userId, d, x.state);
         if (r) n[r]++;
@@ -509,23 +582,30 @@ function adminOperatorRelease_(inquiryId) {
   if (!/^INQ-\d{8}-\d{4,}$/.test(inquiryId)) return { ok: false, title: title, message: '受付ID（例 INQ-20261021-0001）を指定してください。' };
   var changed = [];
   var userId = '';
-  withLock_(function () {
-    var row = findRow_(SHEETS.INQUIRIES, '受付ID', inquiryId);
-    if (!row) return;
-    userId = String(row['LINEユーザーID'] || '').trim();
-    if (!userId) return;
-    inquiryRowsOfUser_(userId).forEach(function (r) {
-      if (parseAutoReplyFlag_(r[OPERATOR.COL]) === false) {
-        var p = {}; p[OPERATOR.COL] = true;
-        updateRow_(SHEETS.INQUIRIES, r.__row, p);
-        changed.push(String(r['受付ID']));
-      }
-    });
-  });
   var released = 0;
-  listOperatorStates_().forEach(function (x) {
-    if ((userId && x.userId === userId) || String(x.state.id) === inquiryId) { releaseOperatorMode_(x.userId, 'admin'); released++; }
+  var busy = withStaffLock_(function () {
+    var row = findRow_(SHEETS.INQUIRIES, '受付ID', inquiryId);
+    var states = listOperatorStates_();
+    var orphan = !row && states.find(function (x) { return String(x.state.id) === inquiryId; });
+    userId = String(row && row['LINEユーザーID'] || orphan && orphan.userId || '').trim();
+    if (!userId) return false;
+    if (staffActiveSend_(readStaffEvents_(), userId)) return true;
+    // 最新の判定行は最後に更新する。途中失敗時は従来の停止判定を維持する。
+    inquiryRowsOfUser_(userId).sort(inquiryRowOrder_).reverse().forEach(function (r) {
+      if (parseAutoReplyFlag_(r[OPERATOR.COL]) !== false) return;
+      var patch = { '自動返信版': Utilities.getUuid() };
+      patch[OPERATOR.COL] = true;
+      updateRow_(SHEETS.INQUIRIES, r.__row, patch);
+      changed.push(String(r['受付ID']));
+    });
+    SpreadsheetApp.flush();
+    if (states.some(function (x) { return x.userId === userId; })) {
+      releaseOperatorMode_(userId, 'admin');
+      released++;
+    }
+    return false;
   });
+  if (busy) return { ok: false, title: title, message: 'WEB 返信の結果が未確定のため、自動返信の再開を保留しました。' };
   if (!userId && !released) return { ok: false, title: title, message: inquiryId + ' は問い合わせ管理に見つかりません。' };
   return { ok: true, title: title,
     message: (changed.length || released ? inquiryId + ' の顧客の自動返信を再開しました。' : inquiryId + ' の顧客は自動返信中です（変更なし）。') +

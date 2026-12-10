@@ -155,18 +155,17 @@ function staffCases_(rows, events) {
   });
 }
 
-function recordStaffInboundLocked_(ev, userId, inquiryId, rows) {
+function recordStaffInboundLocked_(ev, userId, inquiryId, rows, events) {
   var lineMessageId = staffLineMessageId_(ev.message);
   if (!ev.webhookEventId || !/^[0-9A-Z]{26}$/.test(ev.webhookEventId) || !lineMessageId) return;
   var identity = { webhookEventId: ev.webhookEventId, lineMessageId: lineMessageId };
-  var events = readStaffEvents_();
   if (events.some(function (event) {
     return event.type === 'inbound' && event.lineUserId === userId && sameStaffInbound_(event, identity);
   }) || rows.some(function (row) {
     return sameStaffInbound_(staffIntakeIdentity_(row), identity);
   })) return;
   var entry = staffCases_(rows, events).find(function (value) { return value.item.inquiryId === inquiryId; });
-  if (!entry) return;
+  if (!entry) throw new Error('Inbound inquiry unavailable');
   var event = newStaffEvent_(entry.item, 'inbound', null);
   Object.assign(event, identity, {
     receivedAt: staffIso_(Number(ev.timestamp)) || event.at,
@@ -279,6 +278,7 @@ function staffChatRead_(args, rowsByUser, entries) {
     delete copy.__row;
     delete copy.idempotencyKey;
     delete copy.leaseUntil;
+    delete copy.attemptId;
     delete copy.expectedUpdatedAt;
     delete copy.retryNotBefore;
     return copy;
@@ -391,12 +391,22 @@ function staffComplete_(args, entry) {
 }
 
 function staffRecordExternal_(args, entry) {
-  if (!entry.inbound.some(function (event) { return event.id === args.replyToMessageId; })) return staffConflict_(entry.item);
+  if (!entry.inbound.some(function (message) { return message.id === args.replyToMessageId; })) {
+    return staffConflict_(entry.item);
+  }
+  var route = args.externalRoute || 'other';
+  var sentAt = args.sentAt == null ? null : staffIso_(args.sentAt);
+  var text = args.text || '';
+  var duplicate = entry.events.some(function (record) {
+    return record.type === 'external_reply' && record.replyToMessageId === args.replyToMessageId &&
+      record.externalRoute === route && record.recordedBy === args.actor && record.sentAt === sentAt && record.text === text;
+  });
+  if (duplicate) return staffConflict_(entry.item);
   var event = newStaffEvent_(entry.item, 'external_reply', null);
   Object.assign(event, {
-    channel: 'external', externalRoute: args.externalRoute || 'other',
+    channel: 'external', externalRoute: route,
     senderIdentification: 'unavailable', recordedBy: args.actor,
-    sentAt: args.sentAt == null ? null : staffIso_(args.sentAt), status: 'sent', text: args.text || '',
+    sentAt: sentAt, status: 'sent', text: text,
     replyToMessageId: args.replyToMessageId
   });
   return staffMutationResult_(entry, event);
@@ -409,7 +419,7 @@ function staffReserveReply_(args, entry, target) {
     channel: 'web', text: args.text, idempotencyKey: args.idempotencyKey,
     expectedUpdatedAt: args.expectedUpdatedAt,
     replyToMessageId: target, status: 'pending', updatedAt: event.at,
-    leaseUntil: Date.now() + STAFF_SEND_LEASE_MS,
+    leaseUntil: Date.now() + STAFF_SEND_LEASE_MS, attemptId: Utilities.getUuid(),
     from: item.assigneeId, to: item.assigneeId || args.actor,
     fromStatus: item.status, toStatus: 'IN_PROGRESS'
   });
@@ -436,6 +446,16 @@ function staffResumeReply_(args, event, rows, entries, events) {
       event.inquiryId !== args.inquiryId || event.replyToMessageId !== args.replyToMessageId ||
       (event.expectedUpdatedAt && event.expectedUpdatedAt !== args.expectedUpdatedAt)) {
     return staffError_('idempotency_key_reused');
+  }
+  if (event.status === 'pending') {
+    try {
+      if (recoverStaffReplyOutcome_(event)) return staffReplyResult_(event, true, false);
+    } catch (e) {
+      return Object.assign(staffReplyResult_(event, true, false), staffError_('state_unavailable', true));
+    }
+    if (event.leaseUntil <= Date.now()) {
+      return Object.assign(staffReplyResult_(event, true, false), staffError_('reconciliation_required'));
+    }
   }
   var rateLimited = event.status === 'failed' && event.errorCode === 'line_rate_limited';
   if (event.status === 'sent' || (event.status === 'failed' && !rateLimited)) return staffReplyResult_(event, true, false);
@@ -472,6 +492,7 @@ function staffResumeReply_(args, event, rows, entries, events) {
   event.errorCode = null;
   event.retryNotBefore = 0;
   event.leaseUntil = Date.now() + STAFF_SEND_LEASE_MS;
+  event.attemptId = Utilities.getUuid();
   event.updatedAt = new Date().toISOString();
   writeStaffEvent_(event);
   return { delivery: event, resent: true, previousOutcomeUnknown: !rateLimited };
@@ -489,23 +510,48 @@ function staffDeliverReply_(event, resent, previousOutcomeUnknown) {
       lineMessageIds: messages.map(staffLineMessageId_).filter(Boolean), errorCode: null
     };
   } catch (e) {
-    var rateLimited = e instanceof LineApiError && e.status === 429;
+    var lineError = e instanceof LineApiError;
+    var rateLimited = lineError && e.status === 429;
+    var wait = lineError && e.retryAfterMs != null ? e.retryAfterMs : rateLimited ? STAFF_RATE_LIMIT_DELAY_MS : 0;
     var rejected = !previousOutcomeUnknown && e instanceof LineApiError && e.status >= 400 && e.status < 500 && e.status !== 409;
     outcome = {
       status: rejected ? 'failed' : 'unknown',
       errorCode: rejected ? (rateLimited ? 'line_rate_limited' : 'line_rejected') : 'line_result_unknown',
-      retryNotBefore: rateLimited ? Date.now() + (e.retryAfterMs == null ? STAFF_RATE_LIMIT_DELAY_MS : e.retryAfterMs) : 0
+      retryNotBefore: wait > 0 ? Date.now() + wait : 0
     };
   }
+  var props = PropertiesService.getScriptProperties();
+  var key = 'STAFF_REPLY_OUTCOME:' + event.attemptId;
+  // 結果の記録用ロックやシートが使えなくても LINE の応答を保持する。
+  try { props.setProperty(key, JSON.stringify(outcome)); }
+  catch (e) { logWarn_('staff_api.reply_checkpoint_failed', {}); }
   return withStaffLock_(function () {
     var recorded = readStaffEvents_().find(function (candidate) { return candidate.id === event.id; });
-    if (!recorded || recorded.status !== 'pending' || recorded.leaseUntil !== event.leaseUntil) {
+    if (!recorded || recorded.status !== 'pending' || recorded.attemptId !== event.attemptId) {
       return Object.assign(staffError_('state_unavailable', true), { result: 'unknown' });
     }
-    Object.assign(recorded, outcome, { updatedAt: new Date().toISOString(), leaseUntil: 0 });
-    writeStaffEvent_(recorded);
+    commitStaffReplyOutcome_(recorded, outcome, props, key);
     return staffReplyResult_(recorded, false, resent);
   });
+}
+
+function commitStaffReplyOutcome_(event, outcome, props, key) {
+  var saved = Object.assign({}, event, outcome, { updatedAt: new Date().toISOString(), leaseUntil: 0 });
+  writeStaffEvent_(saved);
+  SpreadsheetApp.flush();
+  Object.assign(event, saved);
+  try { props.deleteProperty(key); }
+  catch (e) { logWarn_('staff_api.reply_checkpoint_cleanup_failed', {}); }
+}
+
+function recoverStaffReplyOutcome_(event) {
+  if (!event.attemptId) return false;
+  var props = PropertiesService.getScriptProperties();
+  var key = 'STAFF_REPLY_OUTCOME:' + event.attemptId;
+  var saved = props.getProperty(key);
+  if (!saved) return false;
+  commitStaffReplyOutcome_(event, JSON.parse(saved), props, key);
+  return true;
 }
 
 function staffReconcileReply_(args, entry, active) {
@@ -513,6 +559,9 @@ function staffReconcileReply_(args, entry, active) {
       !staffValidSentAt_(args.sentAt) || (args.sentAt != null && args.outcome !== 'sent')) return staffError_('bad_request');
   if (!active || active.inquiryId !== entry.item.inquiryId || active.id !== args.replyMessageId ||
       active.leaseUntil > Date.now()) return staffConflict_(entry.item);
+  if (active.status === 'pending' && recoverStaffReplyOutcome_(active)) {
+    return staffConflict_(staffInquiry_(entry.row, entry.events).item);
+  }
   Object.assign(active, {
     status: args.outcome, updatedAt: new Date().toISOString(), leaseUntil: 0,
     sentAt: args.sentAt == null ? null : staffIso_(args.sentAt), errorCode: args.outcome === 'failed' ? 'confirmed_not_sent' : null,

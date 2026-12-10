@@ -30,7 +30,7 @@ function env(opts = {}) {
       SPREADSHEET_ID: '1pzu1_-X8-Y7AhAq4ctwgfliYnImkPe6sa4d_TBth1Es', ADMIN_USERS: 'owner@example.com' }, opts.props || {}),
     fetch: (url, params) => {
       if (url.indexOf('/v2/bot/message/reply') !== -1) {
-        if (state.replyFail) return { code: 500, body: { message: 'boom' } };
+        if (state.replyFail) return { code: 400, body: { message: 'Invalid reply token' } };
         const t = JSON.parse(params.payload).replyToken;
         if (opts.relay) return { code: 200, body: {} };
         if (!GOOD.has(t)) return { code: 400, body: { message: 'Invalid reply token' } };
@@ -106,7 +106,7 @@ test('お問い合わせの種別選択は4項目（チャーター見積・フ�
 
 /* ---------- 2〜6. 開始・記録・通知 ---------- */
 
-test('「オペレーターに相談」：相談内容の案内 → 内容を受信 → 受付ID発行・保存（未対応・FALSE）→ 受付完了を1回返信 → 停止 → 運営通知', () => {
+test('「オペレーターに相談」：相談内容の案内 → 内容を受信 → 受付ID発行・保存（未対応・FALSE）→ 直接受信の返信は1回 → 停止 → 運営通知', () => {
   const e = env();
   post(e, postback('a=inq_operator'));
   let r = replies(e);
@@ -118,12 +118,11 @@ test('「オペレーターに相談」：相談内容の案内 → 内容を受
   r = replies(e);
   assert.equal(r.length, 2, '受付完了の返信は1回だけ');
   const ack = replyText(r[1]);
-  assert.match(ack, /^💬 ご相談内容を承りました。/);
-  assert.match(ack, /自動返信を一時停止いたします/);
+  assert.match(ack, /メッセージを受信しました/);
   const rows = e.rows(SHEET);
   assert.equal(rows.length, 1);
   assert.match(rows[0]['受付ID'], /^INQ-\d{8}-0001$/);
-  assert.match(ack, new RegExp('受付ID：' + rows[0]['受付ID']));
+  assert.doesNotMatch(ack, /受付ID/);
   assert.equal(rows[0]['LINEユーザーID'], USER);
   assert.equal(rows[0]['種別'], 'オペレーター相談');
   assert.equal(rows[0]['内容'], '来月の夜景フライトを貸切で相談したいです');
@@ -146,15 +145,15 @@ test('「オペレーターに相談」：相談内容の案内 → 内容を受
 });
 
 test('チャーター見積・その他・担当者に送るも同じ共通処理で受付し、有人対応へ（自動返信有効=FALSE）', () => {
-  for (const [setup, kind, label] of [
-    [(e) => post(e, postback('a=inq_cat&c=4')), /運航条件と料金を確認/, 'チャーター見積'],
-    [(e) => post(e, postback('a=inq_cat&c=5')), /^✅ お問い合わせを承りました。/, 'その他のお問い合わせ']]) {
+  for (const [setup, label] of [
+    [(e) => post(e, postback('a=inq_cat&c=4')), 'チャーター見積'],
+    [(e) => post(e, postback('a=inq_cat&c=5')), 'その他のお問い合わせ']]) {
     const e = env();
     setup(e);
     post(e, text('12/1 4名 東京→箱根 未定あり'));
     assert.equal(e.rows(SHEET)[0]['種別'], label);
     assert.equal(e.rows(SHEET)[0]['自動返信有効'], false);
-    assert.match(replyText(replies(e).pop()), kind);
+    assert.match(replyText(replies(e).pop()), /メッセージを受信しました/);
     const n0 = replies(e).length;
     post(e, text('予約'));
     assert.equal(replies(e).length, n0, '受付後は自動返信しない');
@@ -174,7 +173,7 @@ test('フライト予約について：予約サイト（未公開なら準備�
   assert.deepEqual(m.quickReply.items.map((i) => i.action.data), ['a=inq_operator']);
   assert.equal(e.rows(SHEET).length, 0);
   assert.equal(opState(e), null);
-  assert.equal(e.cache.get('inq:' + USER) || null, null, '入力待ちにしない');
+  assert.equal(e.ctx.getInquiryState_(USER), null, '入力待ちにしない');
   const e2 = env();
   e2.setSetting('BOOKING_SITE_URL', 'https://sky-standard.example/');
   post(e2, postback('a=inq_start'));
@@ -191,7 +190,8 @@ test('フライト予約について：予約サイト（未公開なら準備�
   const [receipt] = e2.rows(SHEET);
   assert.equal(receipt['内容'], inquiry);
   assert.equal(receipt['自動返信有効'], false);
-  assert.ok(replyText(replies(e2).at(-1)).includes(receipt['受付ID']));
+  assert.match(receipt['受付ID'], /^INQ-/);
+  assert.doesNotMatch(replyText(replies(e2).at(-1)), /受付ID/);
   assert.equal(pushes(e2).length, 1);
 });
 
@@ -203,7 +203,7 @@ test('オペレーター対応中は、テキスト・定型語・FAQ・リッ�
   post(e, [text('予約'), text('FAQ'), text('お問い合わせ'), text('料金を教えて'), text('あいうえお'),
     postback('a=menu_unset&item=BOOKING'), postback('a=faq_list'), postback('a=inq_start'), postback('a=inq_operator'),
     postback('a=inq_cat&c=2'), postback('a=inq_handoff'), postback('a=rsv_start'), text('SKY-20261101-A1B2C3'),
-    ev('message', { message: { type: 'image', id: '9' } })]);
+    ev('message', { message: { type: 'image', id: '999999' } })]);
   assert.equal(replies(e).length, before, '自動返信していない');
   assert.equal(pushes(e).length, pushBefore, '運営通知・プッシュもしていない');
   assert.equal(e.rows(SHEET).length, 1, '問い合わせを追加登録していない');
@@ -211,7 +211,7 @@ test('オペレーター対応中は、テキスト・定型語・FAQ・リッ�
   assert.equal(st.id, id);
   assert.equal(st.n, 14, '停止した件数を記録');
   assert.ok(st.last > 0);
-  assert.equal(e.cache.get('inq:' + USER) || null, null, '入力待ち状態にもならない');
+  assert.equal(e.ctx.getInquiryState_(USER), null, '入力待ち状態にもならない');
   assert.equal(e.cache.get('rsv:' + USER) || null, null, '予約ID入力も割り込まない');
   // メッセージ本文はログ・プロパティに残さない
   assert.ok(!JSON.stringify(e.props).includes('料金を教えて'));
@@ -323,23 +323,24 @@ test('他の利用者はオペレーター対応中の影響を受けない', ()
 test('入力待ち中に「オペレーターに相談」を選ぶと前の入力待ちを破棄し、受付後の文は問い合わせとして保存しない', () => {
   const e = env();
   post(e, postback('a=inq_cat&c=4'));
-  assert.equal(JSON.parse(e.cache.get('inq:' + USER)).c, '4');
+  assert.equal(e.ctx.getInquiryState_(USER).c, '4');
   post(e, postback('a=rsv_start'));
-  assert.equal(e.cache.get('inq:' + USER) || null, null, '予約確認を始めると問い合わせの入力待ちを中断');
+  assert.equal(e.ctx.getInquiryState_(USER), null, '予約確認を始めると問い合わせの入力待ちを中断');
   startOperator(e);
-  assert.equal(e.cache.get('inq:' + USER) || null, null);
+  assert.equal(e.ctx.getInquiryState_(USER), null);
   assert.equal(e.cache.get('rsv:' + USER) || null, null);
   post(e, text('予約番号 R-1 の日程を変えたい'));
   assert.equal(e.rows(SHEET).length, 1);
 });
 
-test('通知テンプレート OPERATOR_START が ON なら、相談内容の案内にその文面を使う（受付IDは受付完了で案内）', () => {
+test('通知テンプレート OPERATOR_START が ON なら、相談内容の案内にその文面を使う（入力案内から受付IDの欄を除く）', () => {
   const e = env();
   e.sheets['通知テンプレート'].data.push(['OPERATOR_START', 'オペレーター対応開始', '', 'スタッフにおつなぎします。\n受付ID：{{受付ID}}', 'ON', '']);
   post(e, postback('a=inq_operator'));
   assert.equal(replyText(replies(e)[0]), 'スタッフにおつなぎします。');
   post(e, text('相談です'));
-  assert.match(replyText(replies(e)[1]), /🔖 受付ID：INQ-\d{8}-0001/);
+  assert.doesNotMatch(replyText(replies(e)[1]), /受付ID/);
+  assert.match(e.rows(SHEET)[0]['受付ID'], /^INQ-\d{8}-0001$/);
 });
 
 test('同じ Webhook イベントが再送されても受付IDを重複発行しない（シートの LINEイベントID で照合）', () => {
@@ -352,11 +353,12 @@ test('同じ Webhook イベントが再送されても受付IDを重複発行し
   e.ctx.setInquiryState_(USER, { c: '5' });
   e.ctx.releaseOperatorMode_(USER, 'test');
   const d = e.sheets[SHEET].data; d[1][d[0].indexOf('自動返信有効')] = true;
+  const replyCount = replies(e).length;
   const again = Object.assign({}, evt, { replyToken: tok() });
   post(e, again);
   assert.equal(e.rows(SHEET).length, 1, '行は1件のまま');
   assert.equal(pushes(e).length, 1, '運営通知も1回だけ');
-  assert.match(replyText(replies(e).pop()), new RegExp('受付ID：' + e.rows(SHEET)[0]['受付ID']));
+  assert.equal(replies(e).length, replyCount);
 });
 
 /* ---------- 偽装イベント（GAS単体＝署名未検証） ---------- */
@@ -415,7 +417,7 @@ test('問い合わせ管理を読めない場合は内部記録で判断（停�
   post(e, text('予約'));
   post(e, text('予約', { userId: OTHER }));
   e.ctx.inquiryRowsOfUser_ = orig;
-  assert.equal(replies(e).length, n0 + 1, '停止中の顧客には返信せず、それ以外の顧客には返信');
+  assert.equal(replies(e).length, n0, '台帳を確認できない間は自動返信しない');
   assert.ok(opState(e));
   assert.ok(hasError(e, 'operator.status_check_failed'));
 });
@@ -426,20 +428,18 @@ test('運営に通知できない（通知先未設定）場合はエラーロ�
   assert.ok(hasError(e, 'operator.notify_failed'));
 });
 
-test('応答後にシート保存が失敗してもモードは開始し、運営通知に【要対応】を含め、エラーログに記録', () => {
+test('直接応答後に台帳保存が失敗したら受付・停止・通知を確定せず、エラーを記録する', () => {
   const e = env();
   const orig = e.ctx.appendRow_;
   post(e, postback('a=inq_operator'));
   e.ctx.appendRow_ = (name, obj) => { if (name === SHEET) throw new Error('quota'); return orig(name, obj); };
   post(e, text('相談です'));
   e.ctx.appendRow_ = orig;
-  assert.ok(opState(e));
-  assert.match(pushes(e)[0].json.messages[0].text, /【要対応】問い合わせ管理への保存に失敗/);
+  assert.equal(opState(e), null);
+  assert.equal(e.rows(SHEET).length, 0);
+  assert.equal(pushes(e).length, 0);
+  assert.doesNotMatch(replyText(replies(e).at(-1)), /受付ID|承りました/);
   assert.ok(hasError(e, 'operator.save_failed'));
-  // 行がないため自動では解除されない（停止継続）。管理メニューで解除できる
-  const n0 = replies(e).length;
-  post(e, text('予約'));
-  assert.equal(replies(e).length, n0);
 });
 
 /* ---------- 署名検証済み（リレー）経路 ---------- */

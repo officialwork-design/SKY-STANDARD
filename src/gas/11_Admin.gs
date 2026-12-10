@@ -801,6 +801,8 @@ function triggerFlightReminders() {
 /** 時間主導トリガー：再試行待ち通知の再送（冪等。X-Line-Retry-Key で重複防止） */
 function triggerRetryFailedSends() {
   PropertiesService.getScriptProperties().setProperty(TRIGGER_PROPS.LAST_RETRY, String(Date.now()));
+  try { pruneInquiryDrafts_(); }
+  catch (e) { logWarn_('operator.draft_cleanup_failed', {}); }
   try {
     return retryFailedSends_();
   } catch (e) {

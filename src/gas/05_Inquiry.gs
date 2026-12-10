@@ -55,27 +55,62 @@ function buildInquiryCategoryMessage_() {
   return withQuickReply_(MSG_INQUIRY_MENU, items);
 }
 
-function getInquiryState_(userId) {
+function getInquiryDraft_(prefix, userId) {
   if (!userId) return null;
-  var v = CacheService.getScriptCache().get('inq:' + userId);
-  try { return v ? JSON.parse(v) : null; } catch (e) { return null; }
+  var props = PropertiesService.getScriptProperties();
+  var key = prefix + userId;
+  var raw = props.getProperty(key);
+  if (!raw) return null;
+  var draft = JSON.parse(raw);
+  return draft.until > Date.now() ? draft.value : null;
+}
+
+function setInquiryDraft_(prefix, userId, value, ttlMs) {
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty(prefix + userId, JSON.stringify({
+    until: Date.now() + (ttlMs || APP.INQUIRY_STATE_TTL_SEC * 1000), value: value
+  }));
+}
+
+/** 期限を過ぎた入力待ち・本文候補を既存の定期処理で削除する。 */
+function pruneInquiryDrafts_() {
+  withLock_(function () {
+    var props = PropertiesService.getScriptProperties();
+    var snapshot = props.getProperties();
+    var now = Date.now();
+    Object.keys(snapshot).forEach(function (key) {
+      if (!/^INQUIRY_(INPUT|SOURCE|BOT_EVENT):/.test(key)) return;
+      if (JSON.parse(snapshot[key]).until <= now) props.deleteProperty(key);
+    });
+  }, 5000);
+}
+
+function getInquiryState_(userId) {
+  return getInquiryDraft_('INQUIRY_INPUT:', userId);
 }
 
 /** 問い合わせ内容の入力待ちにする（予約確認の入力待ちは取り消す） */
 function setInquiryState_(userId, state) {
-  CacheService.getScriptCache().remove('rsv:' + userId);
-  CacheService.getScriptCache().put('inq:' + userId, JSON.stringify(state), APP.INQUIRY_STATE_TTL_SEC);
+  setInquiryDraft_('INQUIRY_INPUT:', userId, state);
+  clearReservationState_(userId);
 }
 
 function clearInquiryState_(userId) {
-  if (userId) CacheService.getScriptCache().remove('inq:' + userId);
+  if (userId) PropertiesService.getScriptProperties().deleteProperty('INQUIRY_INPUT:' + userId);
 }
 
-/** 応答が LINE に受理された（または署名検証済み）場合だけ状態を変える */
+/** 署名検証済みの操作では入力待ちを保存してから案内する。 */
 function replyThenSetInquiryState_(ev, userId, message, state) {
-  var res = replyMessage_(ev.replyToken, message);
-  if (userId && (__replySent || isVerifiedEvent_())) setInquiryState_(userId, state);
-  return res;
+  if (userId && isVerifiedEvent_()) {
+    withStaffLock_(function () { setInquiryState_(userId, state); });
+    return replyMessage_(ev.replyToken, message);
+  }
+  if (!userId) return replyMessage_(ev.replyToken, message);
+  return withStaffLock_(function () {
+    var result = replyMessage_(ev.replyToken, message);
+    if (__replySent) setInquiryState_(userId, state);
+    return result;
+  });
 }
 
 /** 種別を選んだとき（postback a=inq_cat&c=N） */
@@ -85,8 +120,10 @@ function startInquiry_(ev, userId, categoryKey) {
   if (k === '2') return startReservationCheck_(ev, userId); // 旧メニュー：予約内容の確認・変更
   if (k === '1' || k === '3') {
     // 案内だけで入力は受けないため、前の入力待ちは中断する（旧メニュー：天候・運航 → FAQ）
+    var verified = isVerifiedEvent_();
+    if (userId && verified) withStaffLock_(function () { clearConversationStates_(userId); });
     var r = replyMessage_(ev.replyToken, k === '1' ? buildFlightGuideMessage_() : buildFaqPageMessage_());
-    if (userId && (__replySent || isVerifiedEvent_())) { clearInquiryState_(userId); clearReservationState_(userId); }
+    if (userId && !verified && __replySent) withStaffLock_(function () { clearConversationStates_(userId); });
     return r;
   }
   var cat = INQUIRY_CATEGORIES[k];
@@ -145,32 +182,19 @@ function handleInquiryInput_(ev, userId, text) {
     ack: key === OPERATOR_CATEGORY_KEY ? 'operator' : key === '4' ? 'charter' : 'inquiry' });
 }
 
-/** 受付IDの採番本体（ロック内で呼ぶこと。ロックは入れ子にしない） */
-function reserveInquiryIdLocked_() {
-  return (function () {
-    var cache = CacheService.getScriptCache();
-    var day = Utilities.formatDate(new Date(), APP.TIMEZONE, 'yyyyMMdd');
-    var key = 'inqseq:' + day;
-    var fromSheet = parseInt(nextId_('INQ', SHEETS.INQUIRIES, '受付ID').split('-').pop(), 10);
-    var fromCache = parseInt(cache.get(key) || '0', 10) + 1;
-    var n = Math.max(fromSheet, fromCache);
-    cache.put(key, String(n), 21600);
-    return 'INQ-' + day + '-' + ('000' + n).slice(-4);
-  })();
+/** 「担当者に送る」はボタンを表示した本文を参照する。旧ボタンは直前の候補を使う。 */
+function handoffLastMessage_(ev, userId, eventId) {
+  var source = getInquiryDraft_('INQUIRY_SOURCE:', userId);
+  if (!source || (eventId && eventId !== source.eventId)) {
+    return replyMessage_(ev.replyToken, buildInquiryCategoryMessage_());
+  }
+  return handoffToOperator_(ev, userId, { category: INQUIRY_CATEGORIES['5'].label, content: source.text,
+    note: '自動応答で未一致→担当者に送る', ack: 'inquiry', source: source });
 }
 
-/** 「担当者に送る」：直前の未一致メッセージを「その他のお問い合わせ」として受け付け、有人対応へ */
-function handoffLastMessage_(ev, userId) {
-  var cache = CacheService.getScriptCache();
-  var source = userId && JSON.parse(cache.get('last:' + userId + ':source') || 'null');
-  var last = source ? source.text : userId && cache.get('last:' + userId);
-  if (!last) return replyMessage_(ev.replyToken, buildInquiryCategoryMessage_());
-  return handoffToOperator_(ev, userId, { category: INQUIRY_CATEGORIES['5'].label, content: last,
-    note: '自動応答で未一致→担当者に送る', ack: 'inquiry', source: source || {} });
-}
-
-/** 受付完了の文面（種類別）。受付IDを必ず含める */
+/** LINE トークンの確認用応答には、まだ確定していない受付情報を含めない。 */
 function inquiryReceivedText_(id, kind) {
+  if (!id) return '📩 メッセージを受信しました。';
   if (kind === 'charter') {
     return '✅ チャーターのお見積りのご依頼を承りました。\n🔖 受付ID：' + id +
       '\n\n担当者が運航条件と料金を確認のうえ、このトークでご案内いたします。ご案内まで、自動返信を一時停止いたします。';

@@ -51,6 +51,7 @@ var MAX_EVENT_AGE_MS = 24 * 3600 * 1000;
 
 /** 現在処理中のイベントの信頼度（verified=署名検証済み）。既定は未検証（安全側） */
 var __eventTrust = { verified: false };
+var __inquiryBotEvent = null;
 
 function getWebhookMode_() {
   var v = getProp_(PROP_KEYS.WEBHOOK_MODE).toLowerCase();
@@ -256,19 +257,33 @@ function handleRelayedWebhook_(req) {
 function processLineEvents_(events, trust) {
   var handled = 0, skipped = 0, retryable = 0;
   events.forEach(function (ev) {
-    if (!claimEvent_(ev.webhookEventId)) {
+    var verified = !!(trust && trust.verified);
+    var cacheKey = ev.webhookEventId ? (verified ? 'relay-evt:' : 'evt:') + ev.webhookEventId : null;
+    // 署名付きの再配信は、途中終了時に残ったキャッシュで止めない。
+    var redelivery = verified && isOneToOne_(ev) && ev.deliveryContext && ev.deliveryContext.isRedelivery &&
+      ['message', 'postback'].indexOf(ev.type) >= 0;
+    if (redelivery ? cacheKey && CacheService.getScriptCache().get(cacheKey) === 'done' : !claimEvent_(cacheKey)) {
       skipped++;
       logInfo_('webhook.duplicate_skipped', { id: ev.webhookEventId, redelivery: ev.deliveryContext && ev.deliveryContext.isRedelivery });
       return;
     }
     __replySent = false;
     __pendingAfterReply = null;
-    __eventTrust = { verified: !!(trust && trust.verified) };
+    __inquiryBotEvent = null;
+    __eventTrust = { verified: verified };
     var failure = null;
     // 追跡開始（LINE操作ログ：受信 → 処理 → 返信 → 終了）。重複受信（上の claimEvent_）は記録しない
     try { traceBegin_(ev); } catch (e) { __trace = null; }
     try {
       dispatchEvent_(ev);
+      if (__inquiryBotEvent) {
+        try { setInquiryBotEvent_(__inquiryBotEvent, 'done'); }
+        catch (e) { logWarn_('operator.bot_outcome_not_saved', {}); }
+      }
+      if (cacheKey) {
+        try { CacheService.getScriptCache().put(cacheKey, 'done', APP.DEDUP_TTL_SEC); }
+        catch (e) { /* 処理済みキャッシュは補助記録 */ }
+      }
       handled++;
     } catch (err) {
       failure = err;
@@ -286,8 +301,8 @@ function processLineEvents_(events, trust) {
       // 利用者へ未応答かつ一時的な失敗なら登録を解除し、LINE の再送で再処理できるようにする。
       // （応答済み、または 400 等の恒久エラーは再処理しても改善しないため解除しない）
       var permanent = (err instanceof LineApiError && !err.retryable) || err instanceof ConfigError;
-      if (ev.webhookEventId && !__replySent && !permanent) {
-        CacheService.getScriptCache().remove('evt:' + ev.webhookEventId);
+      if ((ev.webhookEventId || __eventTrust.verified) && !__replySent && !permanent) {
+        if (cacheKey) CacheService.getScriptCache().remove(cacheKey);
         retryable++;
       }
     } finally {
@@ -308,10 +323,9 @@ function isVerifiedEvent_() {
  * イベント ID を1度だけ処理済みとして登録（true=今回処理してよい）。
  * キャッシュ確認と登録をロック内で行い、同時再送による二重処理を防ぐ。
  */
-function claimEvent_(eventId) {
-  if (!eventId) return true; // ID がないイベント（旧形式）は重複判定不可
+function claimEvent_(key) {
+  if (!key) return true; // ID がないイベント（旧形式）は重複判定不可
   var cache = CacheService.getScriptCache();
-  var key = 'evt:' + eventId;
   return withLock_(function () {
     if (cache.get(key)) return false;
     cache.put(key, '1', APP.DEDUP_TTL_SEC);
@@ -325,6 +339,12 @@ function dispatchEvent_(ev) {
   // 「自動返信有効」が TRUE になっていればここで解除され、通常の自動応答に戻る（12_Operator.gs）
   if (userId && ev.source.type === 'user' && ev.type !== 'unfollow') {
     var mode = operatorModeForWebhook_(ev, userId);
+    if (mode && mode.replayed) {
+      if (__trace) __trace.reported = true;
+      traceStage_('受付・履歴に記録済み', OPLOG.RESULT.IGNORED, '');
+      return;
+    }
+    if (mode && mode.intake) return handoffToOperator_(ev, userId, mode.intake);
     if (mode) return handleOperatorModeEvent_(ev, userId, mode);
   }
   traceStage_('処理の振り分け：' + (__trace ? __trace.op : ev.type), OPLOG.RESULT.STARTED, '');
@@ -392,12 +412,11 @@ function handleTextMessage_(ev, userId, text) {
     cancelInput = true;
   }
   // 2) キーワード・FAQ 応答（記録・状態変更は応答成功後に実行）
+  var verified = isVerifiedEvent_();
+  if (cancelInput && verified) withStaffLock_(function () { clearConversationStates_(userId); });
   var messages = buildAutoReply_(text, userId, ev);
   var res = replyMessage_(ev.replyToken, messages);
-  if (cancelInput && (__replySent || isVerifiedEvent_())) {
-    clearReservationState_(userId);
-    clearInquiryState_(userId);
-  }
+  if (cancelInput && !verified && __replySent) withStaffLock_(function () { clearConversationStates_(userId); });
   runAfterReply_();
   return res;
 }
@@ -412,11 +431,10 @@ function handlePostback_(ev, userId, data) {
   // メニュー操作（リッチメニュー・FAQ）は入力待ちを中断する（応答が受理された場合のみ）
   var startsCheck = p.a === 'menu_unset' && (p.item === 'BOOKING_CHECK' || p.item === '予約確認');
   if (['inq_start', 'menu_unset', 'faq', 'faq_list'].indexOf(p.a) !== -1 && userId && !startsCheck) {
+    var verified = isVerifiedEvent_();
+    if (verified) withStaffLock_(function () { clearConversationStates_(userId); });
     var out = dispatchPostback_(ev, userId, p);
-    if (__replySent || isVerifiedEvent_()) {
-      clearReservationState_(userId);
-      clearInquiryState_(userId);
-    }
+    if (!verified && __replySent) withStaffLock_(function () { clearConversationStates_(userId); });
     return out;
   }
   return dispatchPostback_(ev, userId, p);
@@ -437,11 +455,13 @@ function dispatchPostback_(ev, userId, p) {
     case 'inq_cat':
       return startInquiry_(ev, userId, p.c);
     case 'inq_cancel':
+      var verifiedCancel = isVerifiedEvent_();
+      if (verifiedCancel) withStaffLock_(function () { clearInquiryState_(userId); });
       var r = replyMessage_(ev.replyToken, MSG_INQUIRY_CANCELLED);
-      if (__replySent || isVerifiedEvent_()) clearInquiryState_(userId);
+      if (!verifiedCancel && __replySent) withStaffLock_(function () { clearInquiryState_(userId); });
       return r;
     case 'inq_handoff':
-      return handoffLastMessage_(ev, userId);
+      return handoffLastMessage_(ev, userId, p.e);
     case 'inq_operator':
       return startOperatorRequest_(ev, userId, p.rid);
     case 'faq':

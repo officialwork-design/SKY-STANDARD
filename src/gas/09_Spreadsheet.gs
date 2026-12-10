@@ -232,5 +232,5 @@ function nextId_(prefix, sheetName, idCol) {
       if (n > max) max = n;
     }
   });
-  return head + ('000' + (max + 1)).slice(-4);
+  return head + String(max + 1).padStart(4, '0');
 }

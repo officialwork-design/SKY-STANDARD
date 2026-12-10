@@ -73,19 +73,18 @@ function getCustomerLanguage_(userId) {
 
 /**
  * 利用者ごとの会話の状態。同時に持てる入力待ちは1つだけ。
- *   operator    : 有人対応中（自動返信有効=FALSE。12_Operator.gs。シートが正本）
+ * 有人対応中かどうかは Webhook の振り分け時に台帳から確認済み。
  *   reservation : 予約確認の入力待ち（予約ID／本人確認）。キャッシュ rsv:<userId>（10分）
- *   inquiry     : 問い合わせ内容の入力待ち。キャッシュ inq:<userId>（30分）
+ *   inquiry     : 問い合わせ内容の入力待ち。スクリプトプロパティ（30分）
  *   none        : 通常（キーワード・FAQ の自動返信）
  * 新しい入力待ちを始めると、もう一方の入力待ちは取り消す（中断）。
  * 入力待ちの途中でメニュー操作（リッチメニュー・定型語）をした場合も入力待ちを取り消す（01_Webhook.gs）。
- * 状態はイベントの応答が LINE に受理されてから変更する（偽装イベントで他人の状態を変えない）。
+ * 直接受信の入力待ちは LINE が応答トークンを受理してから変更する。
  */
 function getConversationMode_(userId) {
   if (!userId) return 'none';
-  if (getOperatorState_(userId)) return 'operator';
-  if (getReservationState_(userId)) return 'reservation';
   if (getInquiryState_(userId)) return 'inquiry';
+  if (getReservationState_(userId)) return 'reservation';
   return 'none';
 }
 
@@ -96,20 +95,18 @@ function getReservationState_(userId) {
 }
 
 function setReservationState_(userId, state) {
-  CacheService.getScriptCache().remove('inq:' + userId);
-  CacheService.getScriptCache().put('rsv:' + userId, JSON.stringify(state), APP.RESERVATION_STATE_TTL_SEC);
+  withLock_(function () {
+    clearInquiryState_(userId);
+    CacheService.getScriptCache().put('rsv:' + userId, JSON.stringify(state), APP.RESERVATION_STATE_TTL_SEC);
+  });
 }
 
 function clearReservationState_(userId) {
   if (userId) CacheService.getScriptCache().remove('rsv:' + userId);
 }
 
-/** 入力待ち（予約確認・問い合わせ）と「担当者に送る」用の一時保存をすべて取り消す */
+/** 受付確定後に入力待ちを終了する。 */
 function clearConversationStates_(userId) {
-  if (!userId) return;
-  var cache = CacheService.getScriptCache();
-  cache.remove('rsv:' + userId);
-  cache.remove('inq:' + userId);
-  cache.remove('last:' + userId);
-  cache.remove('last:' + userId + ':source');
+  clearInquiryState_(userId);
+  clearReservationState_(userId);
 }

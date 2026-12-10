@@ -39,12 +39,12 @@ function envelope(kind, body, secret, ts = Date.now()) {
 
 function chat(env, op, args = {}) {
   const kind = 'chat_api';
-  return env.doPost(envelope(kind, { kind, v: 1, op, requestId: requestId(), actor: 'staff-a', lineUserId: user, ...args }, chatSecret));
+  return env.doPost(envelope(kind, { kind, v: 1, op, requestId: requestId(), actor: 'staff-a', lineUserId: user, ...args }, chatSecret, env.ctx.Date?.now() ?? Date.now()));
 }
 
 function operator(env, op, args = {}) {
   const kind = 'operator_state';
-  return env.doPost(envelope(kind, { kind, v: 1, op, requestId: requestId(), lineUserId: user, ...args }, operatorSecret));
+  return env.doPost(envelope(kind, { kind, v: 1, op, requestId: requestId(), lineUserId: user, ...args }, operatorSecret, env.ctx.Date?.now() ?? Date.now()));
 }
 
 function inquiry(env, inquiryId = id) {
@@ -270,15 +270,11 @@ test('LINE 受付後の台帳書き込み失敗から、同じ送信予約を使
   assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
 
   env.ctx.writeStaffEvent_ = originalWrite;
-  const sheetCell = env.sheets['問い合わせ対応履歴'].data[1];
-  const persisted = JSON.parse(sheetCell[0]);
-  persisted.leaseUntil = Date.now() - 1;
-  sheetCell[0] = JSON.stringify(persisted);
-  env.setFetch(() => ({ code: 409, headers: { 'X-Line-Accepted-Request-Id': 'accepted-mock' } }));
-  assert.equal(chat(env, 'send_reply', args).result, 'sent');
-  const sends = env.linePosts('/v2/bot/message/push');
-  assert.equal(sends.length, 2);
-  assert.equal(sends[0].params.headers['X-Line-Retry-Key'], sends[1].params.headers['X-Line-Retry-Key']);
+  env.cache.clear();
+  const recovered = chat(env, 'send_reply', args);
+  assert.equal(recovered.result, 'sent');
+  assert.equal(recovered.replayed, true);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
 });
 
 test('同じ LINE ユーザーに複数の受付があっても案件指定とページングを維持する', () => {
@@ -378,27 +374,25 @@ test('並行する引き継ぎと後日の再処理で、本文の受付と受�
   const first = webhook('postback', { postback: { data: 'a=inq_handoff' } });
   const second = webhook('postback', { postback: { data: 'a=inq_handoff' } });
   receive(env, [original]);
-  const cacheKey = 'last:' + user + ':source';
-  const cached = JSON.parse(env.cache.get(cacheKey));
+  env.cache.clear();
   let overlappingId;
   env.setFetch((url) => {
     if (url.endsWith('/message/reply')) {
-      // 1件目の受付完了応答中に、同じ本文を読んだ別の postback が受付に進む。
-      env.cache.set(cacheKey, JSON.stringify({ ...cached, eventId: second.webhookEventId }));
-      overlappingId = env.ctx.handoffLastMessage_(second, user);
+      // 受付完了応答中にキャッシュを失い、同じ本文を参照する別の操作が重なる。
+      env.cache.clear();
+      assert.equal(env.rows(sheet).length, 1, 'LINE を呼ぶ前に受付IDが確定している');
+      overlappingId = env.ctx.handoffLastMessage_(second, user, original.webhookEventId);
     }
     return { code: 200 };
   });
   assert.equal(receive(env, [first]).ok, true);
   const row = env.rows(sheet)[0];
   assert.equal(overlappingId, row['受付ID']);
-  assert.equal(env.rows(sheet).length, 1);
   assert.equal(row['本文LINEイベントID'], original.webhookEventId);
-  assert.equal(env.linePosts('/v2/bot/message/reply').length, 2); // 元の案内と受付完了
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 2);
 
   env.cache.clear();
-  env.cache.set(cacheKey, JSON.stringify({ ...cached, messageId: '' }));
-  assert.equal(env.ctx.handoffLastMessage_(second, user), row['受付ID']);
+  assert.equal(receive(env, [second, first]).ok, true);
   assert.equal(env.rows(sheet).length, 1);
   assert.equal(env.linePosts('/v2/bot/message/reply').length, 2);
 });
@@ -451,7 +445,8 @@ test('受信と Bot 再開が競合しても、有人対応に振り分けた本
   assert.equal(receive(env, [incoming]).ok, true);
   assert.equal(overlap.error, 'internal_error');
   assert.equal(resume().state.mode, 'auto');
-  assert.equal(receive(env, [incoming]).skipped, 1);
+  env.cache.clear();
+  assert.equal(receive(env, [incoming]).ok, true);
   const events = inquiry(env).events.filter((event) => event.type === 'inbound');
   assert.equal(events.length, 1);
   assert.equal(events[0].text, incoming.message.text);
@@ -471,7 +466,11 @@ test('履歴保存の一時障害では受信を再試行でき、再配信の�
   env.ctx.writeStaffEvent_ = () => { throw new Error('mock Sheets write failure'); };
   assert.equal(receive(env, [incoming]).retryable, 1);
   env.ctx.writeStaffEvent_ = write;
-  assert.equal(receive(env, [incoming]).handled, 1);
+  const state = operator(env, 'get').state;
+  assert.equal(operator(env, 'set', { actor: 'staff-a', mode: 'auto', ifStateToken: state.stateToken }).state.mode, 'auto');
+  env.cache.set('relay-evt:' + incoming.webhookEventId, '1'); // GAS が中断し途中のキャッシュを残した場合
+  const replay = { ...incoming, deliveryContext: { isRedelivery: true } };
+  assert.equal(receive(env, [replay]).handled, 1);
   env.cache.clear();
   assert.equal(receive(env, [incoming]).handled, 1);
   const events = inquiry(env).events.filter((event) => event.type === 'inbound');
@@ -507,4 +506,227 @@ test('429 の期限はキャッシュ消去と受付・送信キーの変更後�
   env.setFetch(() => ({ code: 200 }));
   assert.equal(chat(env, 'send_reply', second).result, 'sent');
   assert.equal(env.linePosts('/v2/bot/message/push').length, 2);
+});
+
+test('受付保存失敗後も本文・種別を保持し、キャッシュ消去と入力取消後の再配信で受付を確定する', () => {
+  const env = environment({ seed: false });
+  const incoming = webhook('message', { message: { type: 'text', id: '22345', text: 'チャーター見積の本文' } });
+  receive(env, [webhook('postback', { postback: { data: 'a=inq_cat&c=4' } })]);
+  env.cache.clear();
+  const append = env.ctx.appendRow_;
+  env.ctx.appendRow_ = (name, row) => {
+    if (name === sheet) throw new Error('mock intake sheet failure');
+    return append(name, row);
+  };
+  assert.equal(receive(env, [incoming]).retryable, 1);
+  assert.equal(env.rows(sheet).length, 0);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 1);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 0);
+  env.ctx.appendRow_ = append;
+  env.ctx.clearInquiryState_(user);
+  env.cache.clear();
+  assert.equal(receive(env, [incoming]).ok, true);
+  const [row] = env.rows(sheet);
+  assert.equal(row['種別'], 'チャーター見積');
+  assert.equal(row['内容'], incoming.message.text);
+  assert.ok(env.linePosts('/v2/bot/message/reply').at(-1).json.messages[0].text.includes(row['受付ID']));
+  const current = operator(env, 'get').state;
+  assert.equal(operator(env, 'set', { actor: 'staff-a', mode: 'auto', ifStateToken: current.stateToken }).ok, true);
+  env.cache.clear();
+  assert.equal(receive(env, [incoming]).ok, true);
+  assert.equal(env.rows(sheet).length, 1);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 2);
+});
+
+test('プロパティが書けない場合、署名付き入力の案内を止め、保存済みの有人履歴は台帳から重複排除する', () => {
+  const env = environment({ seed: false });
+  const getProps = env.ctx.PropertiesService.getScriptProperties;
+  let failedPrefix = 'INQUIRY_INPUT:';
+  env.ctx.PropertiesService.getScriptProperties = () => {
+    const props = getProps();
+    return { ...props, setProperty(key, value) {
+      if (key.startsWith(failedPrefix)) throw new Error('mock properties unavailable');
+      return props.setProperty(key, value);
+    } };
+  };
+  const start = webhook('postback', { postback: { data: 'a=inq_cat&c=5' } });
+  assert.equal(receive(env, [start]).retryable, 1);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 0);
+  failedPrefix = 'OPERATOR_MODE:';
+  assert.equal(receive(env, [start]).ok, true);
+  receive(env, [webhook('message', { message: { type: 'text', id: '32345', text: '受付本文' } })]);
+  assert.equal(env.rows(sheet).length, 1);
+  assert.equal(operator(env, 'get').state.mode, 'operator');
+
+  failedPrefix = 'INQUIRY_ROUTE:';
+  const incoming = webhook('message', { message: { type: 'text', id: '32346', text: '有人の追加本文' } });
+  assert.equal(receive(env, [incoming]).ok, true);
+  const state = operator(env, 'get').state;
+  assert.equal(operator(env, 'set', { actor: 'staff-a', mode: 'auto', ifStateToken: state.stateToken }).ok, true);
+  env.cache.clear();
+  assert.equal(receive(env, [incoming]).ok, true);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 2);
+  assert.equal(inquiry(env, env.rows(sheet)[0]['受付ID']).events.filter((event) => event.type === 'inbound').length, 1);
+});
+
+test('返信予約の保存またはロック取得に失敗した場合は LINE を呼ばない', () => {
+  const env = environment();
+  const args = replyArgs(inquiry(env).inquiry);
+  const write = env.ctx.writeStaffEvent_;
+  env.ctx.writeStaffEvent_ = () => { throw new Error('mock reserve write failure'); };
+  assert.equal(chat(env, 'send_reply', args).error, 'internal_error');
+  env.ctx.writeStaffEvent_ = write;
+  const getLock = env.ctx.LockService.getScriptLock;
+  env.ctx.LockService.getScriptLock = () => ({ tryLock: () => false });
+  assert.equal(chat(env, 'send_reply', args).error, 'internal_error');
+  const inbound = webhook('message', { message: { type: 'text', id: '42345', text: 'ロック復旧後に受信' } });
+  assert.equal(receive(env, [inbound]).ok, false);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 0);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 0);
+  env.ctx.LockService.getScriptLock = getLock;
+  assert.equal(receive(env, [inbound]).ok, true);
+  assert.equal(inquiry(env).events.filter((event) => event.type === 'inbound').length, 1);
+});
+
+test('429 の台帳保存または記録用ロックに失敗しても Retry-After を復元する', () => {
+  for (const failure of ['sheet', 'lock']) {
+    const env = environment();
+    let now = Date.now();
+    env.ctx.Date = class extends Date {
+      static now() { return now; }
+    };
+    const getLock = env.ctx.LockService.getScriptLock;
+    const write = env.ctx.writeStaffEvent_;
+    env.setFetch(() => {
+      if (failure === 'sheet') env.ctx.writeStaffEvent_ = () => { throw new Error('mock outcome write failure'); };
+      else env.ctx.LockService.getScriptLock = () => ({ tryLock: () => false });
+      return { code: 429, headers: { 'Retry-After': '600' } };
+    });
+    const args = replyArgs(inquiry(env).inquiry);
+    assert.equal(chat(env, 'send_reply', args).result, 'unknown');
+    env.ctx.LockService.getScriptLock = getLock;
+    env.ctx.writeStaffEvent_ = write;
+    env.cache.clear();
+    now += 7 * 60000 + 1;
+    assert.equal(chat(env, 'send_reply', args).retryAfterMs, 179999);
+    const different = { ...replyArgs(inquiry(env).inquiry), idempotencyKey: 'idem_9999999999999999' };
+    assert.equal(chat(env, 'send_reply', different).retryAfterMs, 179999);
+    assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
+    now += 179999;
+    env.setFetch(() => ({ code: 200 }));
+    assert.equal(chat(env, 'send_reply', args).result, 'sent');
+    const sends = env.linePosts('/v2/bot/message/push');
+    assert.equal(sends.length, 2);
+    assert.equal(sends[0].params.headers['X-Line-Retry-Key'], sends[1].params.headers['X-Line-Retry-Key']);
+  }
+});
+
+test('429 を台帳にもプロパティにも保存できなければ期限経過だけで再送しない', () => {
+  const env = environment();
+  let now = Date.now();
+  env.ctx.Date = class extends Date {
+    static now() { return now; }
+  };
+  const original = env.ctx.PropertiesService.getScriptProperties;
+  env.ctx.PropertiesService.getScriptProperties = () => {
+    const props = original();
+    return { ...props, setProperty(key, value) {
+      if (key.startsWith('STAFF_REPLY_OUTCOME:')) throw new Error('mock properties failure');
+      return props.setProperty(key, value);
+    } };
+  };
+  const write = env.ctx.writeStaffEvent_;
+  env.ctx.writeStaffEvent_ = (event) => {
+    if (event.status === 'failed') throw new Error('mock result write failure');
+    return write(event);
+  };
+
+  env.setFetch(() => ({ code: 429, headers: { 'Retry-After': '600' } }));
+  const args = replyArgs(inquiry(env).inquiry);
+  assert.equal(chat(env, 'send_reply', args).result, 'unknown');
+  now += 7 * 60000 + 1;
+  const result = chat(env, 'send_reply', args);
+  assert.equal(result.error, 'reconciliation_required');
+  assert.equal(result.retryable, false);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
+  const different = { ...replyArgs(inquiry(env).inquiry), idempotencyKey: 'idem_8888888888888888' };
+  assert.equal(chat(env, 'send_reply', different).error, 'in_progress');
+});
+
+test('5xx の Retry-After とタイムアウト後の結果不明を保持し、同一キーでのみ復旧する', () => {
+  const env = environment();
+  let now = Date.now();
+  env.ctx.Date = class extends Date {
+    static now() { return now; }
+  };
+  const args = replyArgs(inquiry(env).inquiry);
+  env.setFetch(() => ({ code: 503, headers: { 'Retry-After': '30' } }));
+  assert.equal(chat(env, 'send_reply', args).retryAfterMs, 30000);
+  env.cache.clear();
+  now += 29999;
+  assert.equal(chat(env, 'send_reply', args).retryAfterMs, 1);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
+  now++;
+  env.setFetch(() => { throw new Error('mock timeout'); });
+  assert.equal(chat(env, 'send_reply', args).result, 'unknown');
+  env.setFetch(() => ({ code: 409, headers: { 'X-Line-Accepted-Request-Id': 'mock-accepted' } }));
+  assert.equal(chat(env, 'send_reply', args).result, 'sent');
+  const sends = env.linePosts('/v2/bot/message/push');
+  assert.equal(sends.length, 3);
+  assert.equal(new Set(sends.map((call) => call.params.headers['X-Line-Retry-Key'])).size, 1);
+});
+
+test('Bot で処理済みの本文と停止中の操作はキャッシュ消失後に再振り分けしない', () => {
+  const env = environment({ seed: false });
+  const faq = webhook('message', { message: { type: 'text', id: '52345', text: 'FAQ' } });
+  assert.equal(receive(env, [faq]).ok, true);
+  env.ctx.appendRow_(sheet, {
+    '受付ID': id, 'LINEユーザーID': user, '受付日時': '2026-01-01 00:00:00', '自動返信有効': false
+  });
+  const ignored = webhook('postback', { postback: { data: 'a=inq_cat&c=4' } });
+  assert.equal(receive(env, [ignored]).ok, true);
+  env.cache.clear();
+  assert.equal(receive(env, [faq]).ok, true);
+  assert.equal(inquiry(env).events.filter((event) => event.type === 'inbound').length, 0);
+  const state = operator(env, 'get').state;
+  assert.equal(operator(env, 'set', { actor: 'staff-a', mode: 'auto', ifStateToken: state.stateToken }).ok, true);
+  env.cache.clear();
+  assert.equal(receive(env, [ignored]).ok, true);
+  assert.equal(env.ctx.getInquiryState_(user), null);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 1);
+});
+
+test('外部返信の記録失敗から復旧しても、同じ本文に重複記録しない', () => {
+  const env = environment();
+  const item = inquiry(env).inquiry;
+  const args = { ...version(item), replyToMessageId: item.replyToMessageId, externalRoute: 'official_account_manager' };
+  const write = env.ctx.writeStaffEvent_;
+  env.ctx.writeStaffEvent_ = () => { throw new Error('mock external record failure'); };
+  assert.equal(chat(env, 'record_external_reply', args).error, 'internal_error');
+  assert.equal(inquiry(env).inquiry.unansweredCount, 1);
+  env.ctx.writeStaffEvent_ = write;
+  assert.equal(chat(env, 'record_external_reply', args).result, 'changed');
+  assert.equal(chat(env, 'record_external_reply', { ...args, ...version(inquiry(env).inquiry) }).error, 'conflict');
+  assert.equal(inquiry(env).events.filter((event) => event.type === 'external_reply').length, 1);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 0);
+});
+
+test('返信結果のプロパティ保存だけが失敗した場合は確定した台帳から再試行を抑止する', () => {
+  const env = environment();
+  const getProps = env.ctx.PropertiesService.getScriptProperties;
+  env.ctx.PropertiesService.getScriptProperties = () => {
+    const props = getProps();
+    return { ...props, setProperty(key, value) {
+      if (key.startsWith('STAFF_REPLY_OUTCOME:')) throw new Error('mock properties failure');
+      return props.setProperty(key, value);
+    } };
+  };
+  const args = replyArgs(inquiry(env).inquiry);
+  env.setFetch(() => ({ code: 429, headers: { 'Retry-After': '600' } }));
+  assert.equal(chat(env, 'send_reply', args).error, 'line_rate_limited');
+  env.cache.clear();
+  const result = chat(env, 'send_reply', args);
+  assert.equal(result.error, 'line_rate_limited');
+  assert.ok(result.retryAfterMs > 599000 && result.retryAfterMs <= 600000);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
 });
