@@ -59,7 +59,7 @@ function groupAmount_(value) {
 }
 
 /** 設定に誤りがあれば配信を止める。同一グループには1つの宛先キーを割り当てる。 */
-function groupNotificationRoutes_() {
+function groupNotificationRoutes_(testGroupId, test) {
   var raw = getProp_('GROUP_NOTIFICATION_ROUTES');
   var routes;
   try {
@@ -68,12 +68,14 @@ function groupNotificationRoutes_() {
     return null;
   }
   if (!groupRecord_(routes)) return null;
+  var keys = Object.keys(routes);
+  // テスト GAS も本番ルートで宛先を照合する。
+  if (test && !keys.length) return null;
   // 本番 GAS にも専用テスト宛先を登録し、LIVE では未設定のまま配信しない。
-  var testGroupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
   if ((testGroupId || getProp_('GROUP_NOTIFICATION_LIVE') === 'ON') && !GROUP_LINE_ID_PATTERN.test(testGroupId)) return null;
   var testGroup = testGroupId.toLowerCase();
   var seen = Object.create(null);
-  var valid = Object.keys(routes).every(function (key) {
+  var valid = keys.every(function (key) {
     var r = routes[key];
     if (!GROUP_ROUTE_KEY_PATTERN.test(key) || !groupRecord_(r) || typeof r.groupId !== 'string' ||
         !GROUP_LINE_ID_PATTERN.test(r.groupId) || !Array.isArray(r.events) || !Array.isArray(r.scopes) ||
@@ -188,12 +190,14 @@ function handleGroupNotification_(req) {
   if (!validGroupNotification_(p)) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
   if (live && p.safeSnapshot.test === true) return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
 
-  var routes = groupNotificationRoutes_();
+  var testGroupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
+  var routes = groupNotificationRoutes_(testGroupId, test);
   var adminBase = groupNotificationAdminBase_();
-  if (!routes || !adminBase || !getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN)) {
+  var token = getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN);
+  if (!routes || !adminBase || !token) {
     return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
   }
-  var route = test ? groupNotificationTestRoute_(p, adminBase) :
+  var route = test ? groupNotificationTestRoute_(p, adminBase, testGroupId) :
     Object.prototype.hasOwnProperty.call(routes, p.recipientKey) ? routes[p.recipientKey] : null;
   if (!route || !route.enabled || route.events.indexOf(p.type) === -1 ||
       p.routeVersion !== groupNotificationRouteVersion_(route.groupId, adminBase) ||
@@ -202,10 +206,10 @@ function handleGroupNotification_(req) {
       })) return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
 
   try {
-    if (test && !groupNotificationTestChannelReady_()) {
+    if (test && !groupNotificationTestChannelReady_(token)) {
       return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
     }
-    var sent = pushMessage_(route.groupId, renderGroupNotification_(p, adminBase, test), p.retryKey, true);
+    var sent = pushMessage_(route.groupId, renderGroupNotification_(p, adminBase, test), p.retryKey, true, token);
     return { outcome: 'ACCEPTED', httpStatus: sent.status, requestId: sent.requestId, acceptedId: sent.acceptedId };
   } catch (e) {
     if (!(e instanceof LineApiError)) return { outcome: 'RETRY', error: 'GROUP_TRANSPORT_ERROR' };
@@ -229,12 +233,12 @@ function groupLineQuotaExceeded_(error) {
 }
 
 /** テスト専用 GAS のエディタから、管理者が合成予約を専用グループに送る。 */
-function runGroupNotificationTest_() {
+function runGroupNotificationTest_(token) {
   var groupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
   var runId = getProp_('GROUP_NOTIFICATION_TEST_RUN_ID');
   var type = getProp_('GROUP_NOTIFICATION_TEST_EVENT_TYPE') || 'REQUEST_RECEIVED';
-  var tokenVersion = groupTestTokenVersion_();
-  if (!groupTestTargetAllowed_(groupId, tokenVersion) || !GROUP_ROUTE_KEY_PATTERN.test(runId)) {
+  var tokenVersion = groupTestTokenVersion_(token);
+  if (!groupTestTargetAllowed_(groupId, tokenVersion, token) || !GROUP_ROUTE_KEY_PATTERN.test(runId)) {
     throw new Error('テスト専用 GAS のグループと実行 ID を確認してください。');
   }
   var event = {
@@ -276,14 +280,13 @@ function runGroupNotificationTest_() {
   return result;
 }
 
-function groupTestTokenVersion_() {
-  var token = getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN);
+function groupTestTokenVersion_(token) {
   return token ? deterministicUuid_('group-notification-test-token:' + token) : '';
 }
 
-function groupTestTargetAllowed_(groupId, tokenVersion) {
+function groupTestTargetAllowed_(groupId, tokenVersion, token) {
   return getProp_('GROUP_NOTIFICATION_TEST') === 'ON' && getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON' &&
-    !!getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN) && GROUP_LINE_ID_PATTERN.test(groupId) &&
-    getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID') === groupId && !!groupNotificationRoutes_() &&
-    tokenVersion === groupTestTokenVersion_();
+    !!token && GROUP_LINE_ID_PATTERN.test(groupId) &&
+    getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID') === groupId && !!groupNotificationRoutes_(groupId, true) &&
+    tokenVersion === groupTestTokenVersion_(token);
 }

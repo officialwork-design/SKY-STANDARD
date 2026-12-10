@@ -59,7 +59,7 @@ function lineResponseId_(res, name) {
  */
 function lineFetch_(method, path, payload, opts) {
   opts = opts || {};
-  var token = requireProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN);
+  var token = opts.token === undefined ? requireProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN) : opts.token;
   var headers = { Authorization: 'Bearer ' + token };
   if (opts.retryKey) headers['X-Line-Retry-Key'] = opts.retryKey;
   var params = {
@@ -158,12 +158,12 @@ function replyMessage_(replyToken, messages) {
 /**
  * プッシュメッセージ。retryKey（UUID）を指定すると LINE 側でも重複送信が防止される。
  */
-function pushMessage_(to, messages, retryKey, groupDelivery) {
+function pushMessage_(to, messages, retryKey, groupDelivery, token) {
   if (!to) throw new Error('送信先が未指定です');
   return lineFetch_('post', '/v2/bot/message/push', {
     to: to,
     messages: normalizeMessages_(messages)
-  }, { retryKey: retryKey, groupDelivery: groupDelivery });
+  }, { retryKey: retryKey, groupDelivery: groupDelivery, token: token });
 }
 
 /** プロフィール取得（失敗時 null） */

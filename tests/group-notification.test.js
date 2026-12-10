@@ -243,6 +243,55 @@ test('signed staff route refuses the production build, routes, channel and confl
   assert.equal(productionBuild.env.linePosts('/message/push').length, 0);
 });
 
+test('signed staff route blocks a matching WEB and GAS destination in the production routes', () => {
+  const fixture = setup(undefined, { testBuild: true });
+  const { env, request, route } = fixture;
+  const receipt = staffBooking(fixture);
+  env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = group;
+  env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'operations-destination';
+  receipt.routeVersion = env.ctx.groupNotificationRouteVersion_(group, testAdminBase);
+  env.setFetch((url) => url.endsWith('/bot/info')
+    ? { code: 200, body: { basicId: '@test' } }
+    : { code: 200, body: {} });
+
+  for (const routes of ['', '{}', '{', JSON.stringify({ operations: { ...route, enabled: false } })]) {
+    env.props.GROUP_NOTIFICATION_ROUTES = routes;
+    assert.deepEqual(env.doPost(request(receipt)), { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' });
+  }
+  env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = 'C' + 'A'.repeat(32);
+  receipt.routeVersion = env.ctx.groupNotificationRouteVersion_(env.props.GROUP_NOTIFICATION_TEST_GROUP_ID, testAdminBase);
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ operations: { ...route, groupId: testGroup } });
+  assert.deepEqual(env.doPost(request(receipt)), { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' });
+  assert.equal(env.linePosts('/v2/bot/').length, 0);
+  assert.throws(() => env.ctx.runGroupNotificationTest(), /テスト専用 GAS のグループ/);
+  assert.equal(env.linePosts('/message/push').length, 0);
+});
+
+test('a token change during channel verification cannot send a test push with the new token', () => {
+  for (const synthetic of [false, true]) {
+    const fixture = setup(undefined, { testBuild: true });
+    const { env } = fixture;
+    const receipt = staffBooking(fixture);
+    env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-rotated-during-check';
+    env.setFetch((url, params) => {
+      if (url.endsWith('/bot/info')) {
+        assert.equal(params.headers.Authorization, 'Bearer mock-token');
+        env.props.LINE_CHANNEL_ACCESS_TOKEN = 'unverified-token';
+        return { code: 200, body: { basicId: '@test' } };
+      }
+      return { code: 200, body: {} };
+    });
+
+    if (synthetic) {
+      assert.equal(env.ctx.runGroupNotificationTest().result, '対象なし');
+      assert.equal(env.linePosts('/message/push').length, 0);
+    } else {
+      assert.equal(env.doPost(fixture.request(receipt)).outcome, 'ACCEPTED');
+      assert.deepEqual(env.linePosts('/message/push').map(call => call.params.headers.Authorization), ['Bearer mock-token']);
+    }
+  }
+});
+
 test('one unscoped route sends every BACK operations event without geographic identifiers', () => {
   const types = ['REQUEST_RECEIVED', 'REQUEST_APPROVED', 'REQUEST_REJECTED', 'REQUEST_EXPIRED', 'RESERVATION_CHANGE_REQUESTED',
     'RESERVATION_CHANGED', 'ADDITIONAL_PAYMENT_REQUESTED', 'ADDITIONAL_PAYMENT_COMPLETED',
