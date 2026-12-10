@@ -576,6 +576,7 @@ function staffLiveFixture(options) {
   };
   Object.assign(env.props, {
     GROUP_NOTIFICATION_LIVE: 'ON',
+    GROUP_NOTIFICATION_STAFF_LIVE_FROM: new Date(now).toISOString(),
     GROUP_NOTIFICATION_STAFF_LIVE_UNTIL: new Date(now + hour).toISOString(),
     GROUP_NOTIFICATION_ROUTES: JSON.stringify({ [operationsKey]: route })
   });
@@ -624,14 +625,28 @@ test('staff LIVE requires the main signing key and rejects delivery from the iso
   assert.equal(isolated.env.fetchCalls.length, 0);
 });
 
-test('staff LIVE only sends while LIVE is ON and the UTC window is open for at most 3 hours', () => {
+test('staff LIVE rejects missing, invalid, reversed and oversized UTC windows', () => {
   const { env, request, now } = staffLiveFixture();
-  for (const value of [undefined, '', 'invalid', '2030-02-30T00:00:00Z',
-    new Date(now - 1).toISOString(), new Date(now).toISOString(), new Date(now + 3 * hour + 1).toISOString()]) {
-    if (value === undefined) delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL;
-    else env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = value;
+  for (const name of ['GROUP_NOTIFICATION_STAFF_LIVE_FROM', 'GROUP_NOTIFICATION_STAFF_LIVE_UNTIL']) {
+    const original = env.props[name];
+    delete env.props[name];
+    assert.deepEqual(env.doPost(request()), staffDenied, name);
+    for (const value of ['', 'invalid', '2030-02-30T00:00:00Z', original.replace('Z', '+00:00')]) {
+      env.props[name] = value;
+      assert.deepEqual(env.doPost(request()), staffDenied, name);
+    }
+    env.props[name] = original;
+  }
+  for (const [from, until] of [
+    [now, now - 1],
+    [now, now + 3 * hour + 1],
+    [now - 3 * hour, now + 1]
+  ]) {
+    env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = new Date(from).toISOString();
+    env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(until).toISOString();
     assert.deepEqual(env.doPost(request()), staffDenied);
   }
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = new Date(now).toISOString();
   env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(now + 3 * hour).toISOString();
   env.props.GROUP_NOTIFICATION_LIVE = 'OFF';
   assert.deepEqual(env.doPost(request()), staffDenied);
@@ -640,6 +655,50 @@ test('staff LIVE only sends while LIVE is ON and the UTC window is open for at m
   assert.equal(env.doPost(request()).outcome, 'ACCEPTED');
   assert.equal(env.fetchCalls.length, 1);
   assert.equal(env.linePosts('/message/push')[0].json.to, group);
+});
+
+test('signed WEB staff LIVE webhook cannot backfill an event raised before GAS opened', () => {
+  const { env, event, request, now } = staffLiveFixture();
+  const until = now + hour;
+  let receivedAt = now;
+  env.ctx.Date = class extends Date {
+    static now() { return receivedAt; }
+  };
+  // WEB has already opened and signs the event as raised, even on a later attempt.
+  delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM;
+  delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL;
+  assert.deepEqual(env.doPost(request(event, secret, receivedAt)), staffDenied);
+
+  receivedAt += 1;
+  const occurredAt = new Date(receivedAt).toISOString();
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = occurredAt;
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(until).toISOString();
+  const lateRequest = request(event, secret, receivedAt);
+  assert.equal(JSON.parse(lateRequest.payload).occurredAt, event.occurredAt);
+  assert.deepEqual(env.doPost(lateRequest), staffDenied);
+  const inWindow = { ...event, occurredAt };
+  assert.equal(env.doPost({ ...lateRequest, payload: JSON.stringify(inWindow) }).error, 'GROUP_REQUEST_UNAUTHORIZED');
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.doPost(request(inWindow, secret, receivedAt)).outcome, 'ACCEPTED');
+  assert.equal(env.linePosts('/message/push').length, 1);
+});
+
+test('staff LIVE includes the UTC endpoints and rejects late arrivals or invalid event timestamps', () => {
+  const { env, event, request, now } = staffLiveFixture();
+  const until = now + hour;
+  let receivedAt = until;
+  env.ctx.Date = class extends Date {
+    static now() { return receivedAt; }
+  };
+  for (const occurredAt of [undefined, 'invalid', new Date(now - 1).toISOString(), new Date(until + 1).toISOString()]) {
+    assert.deepEqual(env.doPost(request({ ...event, occurredAt }, secret, receivedAt)), staffDenied);
+  }
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.doPost(request({ ...event, occurredAt: new Date(until).toISOString() }, secret, receivedAt)).outcome,
+    'ACCEPTED');
+  receivedAt += 1;
+  assert.deepEqual(env.doPost(request(event, secret, receivedAt)), staffDenied);
+  assert.equal(env.fetchCalls.length, 1);
 });
 
 test('staff LIVE requires every identifier and resolves only the existing SS operations route', () => {
@@ -734,13 +793,10 @@ test('staff LIVE retries 429, 5xx and network failures with the same event key a
   assert.match(pushes[4].json.messages[0].text, /【予約確定】[\s\S]*状態：予約確定/);
 });
 
-test('staff LIVE returns UNKNOWN for an unverified conflict and blocks events at the 23-hour boundary', () => {
-  const { env, event, request, now } = staffLiveFixture();
+test('staff LIVE returns UNKNOWN for an unverified conflict', () => {
+  const { env, request } = staffLiveFixture();
   env.setFetch(() => ({ code: 409, body: '{}' }));
-  const justValid = { ...event, occurredAt: new Date(now - 23 * hour + 1).toISOString() };
-  assert.equal(env.doPost(request(justValid)).error, 'LINE_CONFLICT_UNVERIFIED');
-  const expired = { ...event, occurredAt: new Date(now - 23 * hour).toISOString() };
-  assert.deepEqual(env.doPost(request(expired)), staffDenied);
+  assert.equal(env.doPost(request()).error, 'LINE_CONFLICT_UNVERIFIED');
   assert.equal(env.linePosts('/message/push').length, 1);
 });
 
@@ -766,16 +822,14 @@ test('LINE accepts a staff event once even when the response is lost and the del
 });
 
 for (const scenario of ['window expires at lock', 'window closes during preparation',
-  'LIVE stops during preparation', '23 hours expire during preparation', 'window expires before retry']) {
+  'LIVE stops during preparation', 'window moves forward during preparation', 'window expires before retry']) {
   test(`staff LIVE makes no further LINE call when ${scenario}`, () => {
     const fixture = staffLiveFixture();
     const { env, request } = fixture;
     let now = fixture.now;
     const deadline = now + 1;
     const event = { ...fixture.event };
-    if (scenario.startsWith('23 hours')) {
-      event.occurredAt = new Date(deadline - 23 * hour).toISOString();
-    } else if (scenario.startsWith('window expires')) {
+    if (scenario.startsWith('window expires')) {
       env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(deadline).toISOString();
     }
     env.ctx.Date = class extends Date {
@@ -786,7 +840,7 @@ for (const scenario of ['window expires at lock', 'window closes during preparat
     env.ctx.LockService.getScriptLock = () => ({
       tryLock() {
         lockAttempts++;
-        if (scenario === 'window expires at lock') now = deadline;
+        if (scenario === 'window expires at lock') now = deadline + 1;
         locked = true;
         return true;
       },
@@ -796,7 +850,9 @@ for (const scenario of ['window expires at lock', 'window closes during preparat
     env.ctx.normalizeMessages_ = messages => {
       if (scenario === 'window closes during preparation') delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL;
       if (scenario === 'LIVE stops during preparation') env.props.GROUP_NOTIFICATION_LIVE = 'OFF';
-      if (scenario.startsWith('23 hours')) now = deadline;
+      if (scenario === 'window moves forward during preparation') {
+        env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = new Date(deadline).toISOString();
+      }
       return normalize(messages);
     };
     env.setFetch(() => {

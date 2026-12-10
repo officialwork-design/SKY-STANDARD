@@ -10,7 +10,7 @@
 
 1. `npm test` の結果を確認する。対象 GAS のスクリプト ID、現行バージョン 14、既存デプロイ ID、Web アプリのアクセス設定を制限された運用記録に控える。本番シートの「拡張機能 → Apps Script」で `SkyStandard` の参照先を開き、ライブラリ ID、`developmentMode`（`true` は HEAD、`false` は固定版）、`version`、管理メニューの復元元の版番号を控える。HEAD の場合は下記の `clasp pull --versionNumber 14` で版 14 のコードとマニフェストを配備前に取得し、管理メニューの復元元として保管する。配備前の HEAD に必要な変更がある場合は、その保存済みコードも別の空ディレクトリで `clasp pull` して控え、採用する復元元を配備前に確定する。
 2. 本番 GAS の `GROUP_NOTIFICATION_LIVE` が未設定または `OFF` であることを確認し、`OFF` を明示してから `clasp push` する。対象は `src/gas`。本番シートがライブラリ HEAD を参照する場合、保存済みコードの変更はこの時点で管理メニューにも反映される。固定版を参照する場合は配備前に記録した版で動作を確認する。
-3. Apps Script の「デプロイを管理」で既存 Web アプリを編集し、「新バージョン」で更新する。CLI を使う場合は `clasp deploy -i <既存デプロイID> -d "運営LINEグループ通知"`。既存デプロイの `/exec` URL、実行ユーザー、アクセス設定を確認する。「LINE接続チェック」の Web アプリ版表示で `2026-12-10.5` を確認する。
+3. Apps Script の「デプロイを管理」で既存 Web アプリを編集し、「新バージョン」で更新する。CLI を使う場合は `clasp deploy -i <既存デプロイID> -d "運営LINEグループ通知"`。既存デプロイの `/exec` URL、実行ユーザー、アクセス設定を確認する。「LINE接続チェック」の Web アプリ版表示で `2026-12-10.6` を確認する。
 
 ## 2. Script Properties を確認し、OFF のまま配備確認する
 
@@ -18,7 +18,7 @@
 
 - `GROUP_NOTIFICATION_LIVE`
 - `GROUP_NOTIFICATION_ROUTES`
-- `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL`（初期配備時は未設定）
+- `GROUP_NOTIFICATION_STAFF_LIVE_FROM` と `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL`（初期配備時は未設定）
 - `GROUP_NOTIFICATION_TEST_GROUP_ID`（既存の隔離試験用グループがある場合の除外 ID）
 - `GROUP_NOTIFICATION_ADMIN_BASE_URL`
 - `RESERVATION_WEBHOOK_SECRET`
@@ -107,8 +107,8 @@ WEB の既存の TEST ワーカーは LINE の直接送信を使用する。こ�
 
 - **本番の即時停止**は GAS の `GROUP_NOTIFICATION_LIVE=OFF`。運営グループ通知と旧 `reservation_event` 経由の新規送信を止める。処理中の試行は WEB 台帳で受付結果を確認する。継続停止時は WEB の運営向け GAS 設定を適用前の状態に戻す。共有の URL・署名設定を別機能で使っている場合は、運営配信の設定だけを切り離す。停止中の確定失敗や受付不明を再開時に新しいキーで一括再送しない。
 - **Web アプリの切り戻し**は OFF と WEB 側停止を確認してから、Apps Script の「デプロイを管理」で同じデプロイ ID を編集し、バージョン 14 に戻す。CLI では `clasp deploy -i <既存デプロイID> -V 14`。同じ `/exec` URL がバージョン 14 を参照することを確認する。
-- **管理メニューの切り戻し**では、固定版なら配備前に記録したライブラリ ID・版番号・`developmentMode: false` を確認し、参照先を変えていた場合は戻す。HEAD なら本体 GAS の保存済みコードを下記の手順で戻す。Web アプリの版を切り替えても HEAD の保存済みコードは更新されない。
-- **スタッフ限定 LIVE の停止**はメイン GAS と WEB ワーカーの両方で許可期限を解除する。 [スタッフ通知の停止と切り戻し](deployment-staff-live-notification-20261210.md#停止と切り戻し)
+- **管理メニューの切り戻し**では、固定版なら配備前に記録したライブラリ ID・版番号・`developmentMode: false` を確認し、参照先を変えていた場合は戻す。HEAD なら、管理メニューが参照するメイン GAS の保存済みコード・マニフェストを下記の手順で戻す。Web アプリの版を切り替えても HEAD の保存済みコードは更新されない。
+- **スタッフ限定 LIVE の停止**は正式 WEB（Cloud Run）と LINE 通知ワーカーで許可期限を解除して反映を照合し、続いてメイン GAS で許可窓の開始と終了を解除する。 [スタッフ通知の停止と切り戻し](deployment-staff-live-notification-20261210.md#停止と切り戻し)
 - **隔離試験の停止**は専用 GAS の `GROUP_NOTIFICATION_TEST=OFF`。専用の再送トリガーを停止し、必要に応じて専用ボットをテストグループから退出させる。
 
 ### HEAD 参照時の復元

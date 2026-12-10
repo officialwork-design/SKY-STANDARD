@@ -184,19 +184,22 @@ function hasStaffLiveIdentifier_(p) {
     p.routingPolicyVersion === GROUP_STAFF_LIVE_POLICY || p.recipientKey === GROUP_STAFF_LIVE_RECIPIENT);
 }
 
-/** スタッフ通知を送れる UTC の期限。未設定・不正・3時間超は閉じる。 */
-function staffLiveNotificationDeadline_() {
-  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON' || getProp_('GROUP_NOTIFICATION_TEST') === 'ON') return 0;
-  var value = getProp_('GROUP_NOTIFICATION_STAFF_LIVE_UNTIL');
-  if (!groupIsoDate_(value) || !value.endsWith('Z')) return 0;
-  var deadline = Date.parse(value);
-  if (new Date(deadline).toISOString().slice(0, 19) !== value.slice(0, 19)) return 0;
-  var remaining = deadline - Date.now();
-  return remaining > 0 && remaining <= GROUP_STAFF_LIVE_MAX_WINDOW_MS ? deadline : 0;
+function staffLiveUtcTime_(value) {
+  if (!groupIsoDate_(value) || !value.endsWith('Z')) return NaN;
+  var time = Date.parse(value);
+  return new Date(time).toISOString().slice(0, 19) === value.slice(0, 19) ? time : NaN;
+}
+
+/** 発生時刻を含む、有効なスタッフ通知窓の UTC 期限。 */
+function staffLiveNotificationDeadline_(occurredAt) {
+  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON' || getProp_('GROUP_NOTIFICATION_TEST') === 'ON') return NaN;
+  var from = staffLiveUtcTime_(getProp_('GROUP_NOTIFICATION_STAFF_LIVE_FROM'));
+  var until = staffLiveUtcTime_(getProp_('GROUP_NOTIFICATION_STAFF_LIVE_UNTIL'));
+  return from <= occurredAt && occurredAt <= until && until - from <= GROUP_STAFF_LIVE_MAX_WINDOW_MS ? until : NaN;
 }
 
 /** BACK のワーカーは JSON の outcome を読み取り、同じ配信・試行行に反映する。 */
-function handleGroupNotification_(req) {
+function handleGroupNotification_(req, receivedAt) {
   var live = getProp_('GROUP_NOTIFICATION_LIVE') === 'ON';
   var test = getProp_('GROUP_NOTIFICATION_TEST') === 'ON';
   var testBuild = typeof groupNotificationTestRoute_ === 'function';
@@ -238,14 +241,14 @@ function handleGroupNotification_(req) {
         !s || s.staffLive !== true || s.test !== true ||
         p.routingPolicyVersion !== GROUP_STAFF_LIVE_POLICY || p.recipientKey !== GROUP_STAFF_LIVE_RECIPIENT ||
         (p.type !== 'REQUEST_RECEIVED' && p.type !== 'REQUEST_APPROVED')) return staffNotPermitted;
-    if (!validGroupNotification_(p)) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
-    if (!RESERVATION_ID_V2_PATTERN.test(s.number)) return staffNotPermitted;
+    if (!groupIsoDate_(p.occurredAt)) return staffNotPermitted;
     var occurredAt = Date.parse(p.occurredAt);
-    var now = Date.now();
-    if (occurredAt - now > APP.MAX_CLOCK_SKEW_MS) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
-    // LINE の retry key 保持期間より前に失効させる。処理開始時に取得した期限も超えない。
-    staffDeadline = Math.min(staffLiveNotificationDeadline_(), occurredAt + GROUP_STAFF_LIVE_MAX_AGE_MS);
-    if (Date.now() >= staffDeadline) return staffNotPermitted;
+    staffDeadline = staffLiveNotificationDeadline_(occurredAt);
+    if (!(receivedAt <= staffDeadline) || receivedAt - occurredAt >= GROUP_STAFF_LIVE_MAX_AGE_MS) return staffNotPermitted;
+    if (!validGroupNotification_(p) || occurredAt - receivedAt > APP.MAX_CLOCK_SKEW_MS) {
+      return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
+    }
+    if (!RESERVATION_ID_V2_PATTERN.test(s.number)) return staffNotPermitted;
   }
 
   var testGroupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
@@ -264,8 +267,10 @@ function handleGroupNotification_(req) {
       })) return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
 
   var canSend = function () {
-    var currentDeadline = staffLiveNotificationDeadline_();
-    return Date.now() < Math.min(staffDeadline, currentDeadline);
+    // 処理開始時の期限と、LINE の retry key 保持期間も超えない。
+    var now = Date.now();
+    var currentDeadline = staffLiveNotificationDeadline_(occurredAt);
+    return now <= Math.min(staffDeadline, currentDeadline) && now - occurredAt < GROUP_STAFF_LIVE_MAX_AGE_MS;
   };
 
   try {
@@ -284,7 +289,7 @@ function handleGroupNotification_(req) {
     return staffLive ? withLock_(send) : send();
   } catch (e) {
     if (!(e instanceof LineApiError)) {
-      if (staffLive && Date.now() >= staffDeadline) return staffNotPermitted;
+      if (staffLive && !canSend()) return staffNotPermitted;
       return { outcome: 'RETRY', error: 'GROUP_TRANSPORT_ERROR' };
     }
     var meta = { requestId: e.requestId || null };
