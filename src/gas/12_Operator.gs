@@ -31,7 +31,8 @@
  * ■ 安全性（GAS単体受信＝署名未検証の前提）
  *   - 停止の開始（オペレーターに相談）：先に応答し、LINE が応答を受理した（本物の応答トークン）場合のみ。
  *   - 再開：Webhook からは不可。シートを TRUE にするか、管理メニュー（ADMIN_USERS 確認あり）のみ。
- *   - 停止中のイベントは返信しないため真偽を確認できない。本文の保存・通知はせず、件数と最終受信時刻のみ記録する。
+ *   - 停止中の未検証イベントは件数と最終受信時刻のみ記録する。
+ *     WEB チャット設定時は署名検証済みの新着メッセージを受付IDに紐づける。
  */
 
 var OPERATOR = {
@@ -229,6 +230,9 @@ function isOperatorMode_(userId) {
  */
 function handleOperatorModeEvent_(ev, userId) {
   var st = getOperatorState_(userId) || {};
+  if (st.id && ev.type === 'message' && isVerifiedEvent_() && getProp_(PROP_KEYS.CHAT_API_SECRET)) {
+    recordStaffInbound_(ev, userId, st.id);
+  }
   if (ev.type === 'message' || ev.type === 'postback') {
     st.n = (Number(st.n) || 0) + 1;
     st.last = Date.now();
@@ -304,10 +308,14 @@ function handoffToOperator_(ev, userId, o) {
         '内容': String(o.content || '').substring(0, 5000), '対応状況': '未対応', '担当者': '', '回答日時': '',
         '備考': [OPERATOR.NOTE_ACTIVE, o.important ? '重要' : '', o.note || '', name ? 'LINE表示名：' + name : '',
           isVerifiedEvent_() ? '' : 'GAS単体受信（応答トークン確認済み・署名未検証）'].filter(String).join(' / '),
-        'LINEイベントID': eventId
+        'LINEイベントID': eventId,
+        'LINEメッセージID': o.source ? (o.source.messageId || '') : staffLineMessageId_(ev.message),
+        '本文LINEイベントID': o.source ? (o.source.eventId || '') : eventId,
+        '本文署名検証済み': o.source ? (o.source.verified === true) : isVerifiedEvent_()
       };
       row[OPERATOR.COL] = false;
       appendRow_(SHEETS.INQUIRIES, row);
+      SpreadsheetApp.flush();
     });
   } catch (e) {
     saved = false;

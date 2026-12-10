@@ -554,7 +554,8 @@ test('シート列・設定行の補完：「自動返信有効」列を末尾�
   assert.match(r.message, /問い合わせ管理：自動返信有効/);
   assert.match(r.message, /自動返信有効：TRUE／FALSE）：設定しました/);
   const h = [...e.sheets[SHEET].data[0]];
-  assert.deepEqual(h, ['受付ID', 'LINEユーザーID', '受付日時', '種別', '内容', '対応状況', '担当者', '回答日時', '備考', '自動返信有効', 'LINEイベントID']);
+  assert.deepEqual(h, ['受付ID', 'LINEユーザーID', '受付日時', '種別', '内容', '対応状況', '担当者', '回答日時',
+    '備考', '自動返信有効', 'LINEイベントID', 'LINEメッセージID', '本文LINEイベントID', '本文署名検証済み', '自動返信版']);
   assert.deepEqual([...e.sheets[SHEET].data[1]].slice(0, 9), before, '既存の行は変更しない');
   const row = e.rows(SHEET)[0];
   assert.equal(row['自動返信有効'], '', '既存行は空欄のまま（= 判定に使わない）');

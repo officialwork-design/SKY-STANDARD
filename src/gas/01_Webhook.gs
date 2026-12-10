@@ -38,6 +38,7 @@
  *   - { kind:'line_webhook' }      : リレー経由（署名検証済み）
  *   - { kind:'liff_api' }          : 予約確認画面（ID トークンをサーバー側で検証）
  *   - { kind:'reservation_event' } : 予約サイトからの予約イベント（HMAC 署名）
+ *   - { kind:'chat_api' / 'operator_state' } : WEB 管理画面（HMAC 署名）
  */
 
 /** Webhook の受信方式 */
@@ -89,6 +90,7 @@ function doPost(e) {
     if (req.kind === 'liff_api') return jsonOut_(handleLiffApi_(req));
     if (req.kind === 'reservation_event') return jsonOut_(handleReservationEvent_(req));
     if (req.kind === 'group_notification') return jsonOut_(handleGroupNotification_(req));
+    if (req.kind === 'chat_api' || req.kind === 'operator_state') return jsonOut_(handleStaffApi_(req));
     return jsonOut_({ ok: false, error: 'unknown_kind' });
   } catch (err) {
     if (err instanceof ConfigError) {
@@ -389,7 +391,7 @@ function handleTextMessage_(ev, userId, text) {
     cancelInput = true;
   }
   // 2) キーワード・FAQ 応答（記録・状態変更は応答成功後に実行）
-  var messages = buildAutoReply_(text, userId);
+  var messages = buildAutoReply_(text, userId, ev);
   var res = replyMessage_(ev.replyToken, messages);
   if (cancelInput && (__replySent || isVerifiedEvent_())) {
     clearReservationState_(userId);

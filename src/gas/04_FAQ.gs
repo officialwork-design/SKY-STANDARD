@@ -136,7 +136,7 @@ function faqAnswerMessage_(faq) {
  * 受信テキストへの自動応答メッセージを組み立てる。
  * @return {Object[]} メッセージ配列（最大5件）
  */
-function buildAutoReply_(text, userId) {
+function buildAutoReply_(text, userId, ev) {
   __pendingUserId = userId || null;
   var norm = normalizeText_(text);
   var faqs = loadFaqs_();
@@ -152,7 +152,7 @@ function buildAutoReply_(text, userId) {
   var faq = searchFaq_(norm, faqs, false);
   if (faq) return [faqAnswerMessage_(faq)];
 
-  return buildUnmatchedReply_(text, userId);
+  return buildUnmatchedReply_(text, userId, ev);
 }
 
 /** インテント別の応答 */
@@ -266,11 +266,15 @@ function buildFaqAnswerById_(id) {
 }
 
 /** 一致なし：担当者へ送るか選択してもらう */
-function buildUnmatchedReply_(text, userId) {
+function buildUnmatchedReply_(text, userId, ev) {
   if (userId && text) {
     // 「担当者に送る」用に直前のメッセージを保持。未検証イベントでは応答成功後にのみ保存する
     __pendingAfterReply = function () {
-      CacheService.getScriptCache().put('last:' + userId, String(text).substring(0, 2000), APP.INQUIRY_STATE_TTL_SEC);
+      CacheService.getScriptCache().put('last:' + userId + ':source', JSON.stringify({
+        text: String(text).substring(0, 2000),
+        eventId: ev && ev.webhookEventId || '', messageId: ev && staffLineMessageId_(ev.message),
+        verified: isVerifiedEvent_()
+      }), APP.INQUIRY_STATE_TTL_SEC);
     };
   }
   var items = [];

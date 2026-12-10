@@ -1,0 +1,438 @@
+/**
+ * 問い合わせ管理の受付行と WEB 案件履歴を受付IDで結合する。
+ * 履歴1件を1セルに保存し、状態変更とその監査を同じ書き込みで確定する。
+ */
+var STAFF_EVENTS_SHEET = '問い合わせ対応履歴';
+var STAFF_EVENT_COLUMN = 'イベントJSON';
+var STAFF_SEND_LEASE_MS = 7 * 60 * 1000;
+var STAFF_SEND_RETRY_MS = 23 * 60 * 60 * 1000;
+
+function readStaffEvents_() {
+  if (!getSpreadsheet_().getSheetByName(STAFF_EVENTS_SHEET)) return [];
+  return readRows_(STAFF_EVENTS_SHEET).map(function (row) {
+    var event = JSON.parse(row[STAFF_EVENT_COLUMN]);
+    if (!event.id || !event.inquiryId || !event.lineUserId || !event.type) throw new Error('Invalid staff event');
+    event.__row = row.__row;
+    return event;
+  });
+}
+
+function writeStaffEvent_(event) {
+  var row = event.__row;
+  var payload = Object.assign({}, event);
+  delete payload.__row;
+  var values = {};
+  values[STAFF_EVENT_COLUMN] = JSON.stringify(payload);
+  if (row) {
+    updateRow_(STAFF_EVENTS_SHEET, row, values);
+    return;
+  }
+  var ss = getSpreadsheet_();
+  if (!ss.getSheetByName(STAFF_EVENTS_SHEET)) ss.insertSheet(STAFF_EVENTS_SHEET);
+  ensureColumns_(STAFF_EVENTS_SHEET, [STAFF_EVENT_COLUMN]);
+  event.__row = appendRow_(STAFF_EVENTS_SHEET, values);
+}
+
+function newStaffEvent_(item, type, actor) {
+  return {
+    id: Utilities.getUuid(), inquiryId: item.inquiryId, lineUserId: item.lineUserId,
+    type: type, actor: actor, at: new Date().toISOString()
+  };
+}
+
+function staffInquiryStatus_(row) {
+  var label = String(row['対応状況'] || '').trim();
+  if (OPERATOR.DONE_VALUES.indexOf(label) >= 0) return 'RESOLVED';
+  if (label === 'キャンセル・取下げ') return 'CANCELLED';
+  return !label || label === '未対応' ? 'UNHANDLED' : 'IN_PROGRESS';
+}
+
+function staffInquiry_(row, events) {
+  var item = {
+    inquiryId: String(row['受付ID']), lineUserId: String(row['LINEユーザーID']).trim(),
+    receivedAt: staffIso_(row['受付日時']), category: String(row['種別'] || ''),
+    assigneeId: null, legacyAssignee: String(row['担当者'] || '') || null,
+    status: staffInquiryStatus_(row), completedBy: null, completedAt: null,
+    lastReplyBy: null, lastReplyAt: staffIso_(row['回答日時'])
+  };
+  events.forEach(function (event) {
+    if (event.type === 'assignment' || event.type === 'reply') item.assigneeId = event.to;
+    if (event.toStatus) item.status = event.toStatus;
+    if (event.reopened) {
+      item.completedBy = null;
+      item.completedAt = null;
+    }
+    if (event.type === 'completion') {
+      item.completedBy = event.actor;
+      item.completedAt = event.at;
+    }
+    if ((event.type === 'reply' || event.type === 'external_reply') && event.sentAt &&
+        (!item.lastReplyAt || event.sentAt >= item.lastReplyAt)) {
+      item.lastReplyAt = event.sentAt;
+      item.lastReplyBy = event.actor;
+    }
+  });
+  var received = {
+    id: 'receipt:' + item.inquiryId, type: 'intake', inquiryId: item.inquiryId, lineUserId: item.lineUserId,
+    actor: null, at: item.receivedAt || '1970-01-01T00:00:00.000Z', text: String(row['内容'] || ''),
+    webhookEventId: String(row['LINEイベントID'] || '') || null,
+    contentWebhookEventId: String(row['本文LINEイベントID'] || '') || null,
+    lineMessageId: String(row['LINEメッセージID'] || '') || null,
+    verified: row['本文署名検証済み'] === true ? true : row['本文署名検証済み'] === false ? false : null
+  };
+  var inbound = [received].concat(events.filter(function (event) { return event.type === 'inbound'; }));
+  inbound.sort(function (a, b) { return (a.receivedAt || a.at).localeCompare(b.receivedAt || b.at); });
+  item.replyToMessageId = inbound[inbound.length - 1].id;
+  var lastAnswered = inbound.map(function (event) { return staffAnswered_(events, event.id); }).lastIndexOf(true);
+  item.unansweredCount = inbound.length - lastAnswered - 1;
+  item.expectedUpdatedAt = staffToken_([item, row[OPERATOR.COL], events.map(function (event) {
+    return [event.id, event.status, event.updatedAt];
+  })]);
+  return { item: item, intake: received, events: events, row: row };
+}
+
+function staffAnswered_(events, inboundId) {
+  return events.some(function (event) {
+    return event.replyToMessageId === inboundId && event.status === 'sent';
+  });
+}
+
+function staffActiveSend_(events, userId) {
+  return events.find(function (event) {
+    return event.lineUserId === userId && (event.status === 'pending' || event.status === 'unknown');
+  });
+}
+
+function staffCases_(rows, events) {
+  var byId = Object.create(null);
+  events.forEach(function (event) { (byId[event.inquiryId] || (byId[event.inquiryId] = [])).push(event); });
+  return rows.filter(function (row) {
+    return /^INQ-\d{8}-\d{4,}$/.test(String(row['受付ID'])) && staffUserId_(String(row['LINEユーザーID']).trim());
+  }).map(function (row) {
+    return staffInquiry_(row, (byId[row['受付ID']] || []).filter(function (event) {
+      return event.lineUserId === String(row['LINEユーザーID']).trim();
+    }));
+  });
+}
+
+function recordStaffInbound_(ev, userId, inquiryId) {
+  if (!ev.webhookEventId || !/^[0-9A-Z]{26}$/.test(ev.webhookEventId) || !staffLineMessageId_(ev.message)) return;
+  withStaffLock_(function () {
+    var rows = inquiryRowsOfUser_(userId);
+    var mode = staffOperatorSnapshot_(userId, rows);
+    if (mode.mode !== 'operator' || mode.inquiryId !== inquiryId) return;
+    var events = readStaffEvents_();
+    var lineMessageId = staffLineMessageId_(ev.message);
+    if (events.some(function (event) {
+      return event.webhookEventId === ev.webhookEventId ||
+        (event.lineUserId === userId && event.lineMessageId === lineMessageId);
+    }) || rows.some(function (row) {
+      return String(row['LINEイベントID']) === ev.webhookEventId || String(row['LINEメッセージID']) === lineMessageId;
+    })) return;
+    var entry = staffCases_(rows, events).find(function (value) { return value.item.inquiryId === inquiryId; });
+    if (!entry) return;
+    var event = newStaffEvent_(entry.item, 'inbound', null);
+    Object.assign(event, {
+      receivedAt: staffIso_(Number(ev.timestamp)) || event.at, webhookEventId: ev.webhookEventId,
+      lineMessageId: lineMessageId, verified: true, messageType: String(ev.message.type || 'message').slice(0, 30),
+      text: ev.message.type === 'text' ? String(ev.message.text || '').slice(0, 5000) : ''
+    });
+    if (entry.item.status === 'RESOLVED' && (!entry.item.completedAt || event.receivedAt > entry.item.completedAt)) {
+      event.fromStatus = 'RESOLVED';
+      event.toStatus = entry.item.assigneeId ? 'IN_PROGRESS' : 'UNHANDLED';
+      event.reopened = true;
+    }
+    writeStaffEvent_(event);
+  });
+}
+
+function staffMessage_(event) {
+  var inbound = event.type === 'intake' || event.type === 'inbound';
+  return {
+    messageId: event.id, direction: inbound ? 'in' : 'out', type: event.messageType || 'text',
+    text: event.text || '', at: event.sentAt || event.receivedAt || event.at,
+    status: inbound ? (event.verified === true ? 'received' : 'received_unverified') : event.status,
+    verified: event.verified === undefined ? null : event.verified,
+    actor: event.actor, inquiryId: event.inquiryId, errorCode: event.errorCode || null,
+    updatedAt: event.updatedAt || event.at, lineMessageId: event.lineMessageId || null,
+    lineMessageIds: event.lineMessageIds || [], webhookEventId: event.webhookEventId || null,
+    contentWebhookEventId: event.contentWebhookEventId || null, replyToMessageId: event.replyToMessageId || null,
+    channel: inbound ? 'line' : event.type === 'external_reply' ? 'external' : 'web',
+    externalRoute: event.externalRoute || null, senderIdentification: event.senderIdentification || null,
+    recordedBy: event.recordedBy || null, recordedAt: event.type === 'external_reply' ? event.at : null,
+    sentAt: event.sentAt || null
+  };
+}
+
+function staffMessages_(entry) {
+  return [entry.intake].concat(entry.events.filter(function (event) {
+    return ['inbound', 'reply', 'external_reply'].indexOf(event.type) >= 0;
+  })).map(staffMessage_);
+}
+
+function staffPage_(items, args, cursor, at, id) {
+  var limit = args.limit === undefined ? 50 : args.limit;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) return null;
+  if (cursor != null && (typeof cursor !== 'string' || cursor.length > 170)) return null;
+  var key = function (item) { return at(item) + '|' + id(item); };
+  var filtered = items.filter(function (item) { return !cursor || key(item) < cursor; });
+  filtered.sort(function (a, b) { return key(a) < key(b) ? 1 : key(a) > key(b) ? -1 : 0; });
+  var page = filtered.slice(0, limit);
+  return { items: page, nextCursor: filtered.length > limit ? key(page[page.length - 1]) : null };
+}
+
+function staffConversations_(rowsByUser, entries, customers) {
+  var byUser = Object.create(null);
+  entries.forEach(function (entry) {
+    var userId = entry.item.lineUserId;
+    (byUser[userId] || (byUser[userId] = [])).push(entry);
+  });
+  return Object.keys(byUser).map(function (userId) {
+    var cases = byUser[userId].sort(function (a, b) { return inquiryRowOrder_(a.row, b.row); });
+    var mode = staffOperatorSnapshot_(userId, rowsByUser[userId]);
+    var active = cases.find(function (entry) { return entry.item.inquiryId === mode.inquiryId; }) || cases[0];
+    var messages = [].concat.apply([], cases.map(staffMessages_));
+    var latest = staffPage_(messages, { limit: 1 }, null, function (m) { return m.at; }, function (m) { return m.messageId; }).items[0];
+    var customer = customers[userId] || {};
+    var statusLabels = { UNHANDLED: '未対応', IN_PROGRESS: '対応中', RESOLVED: '完了', CANCELLED: 'キャンセル・取下げ' };
+    return {
+      lineUserId: userId, displayName: String(customer['表示名'] || '') || null, blocked: customer['友だち状態'] === 'ブロック',
+      lastMessageAt: latest.at, lastDirection: latest.direction, lastSummary: latest.text.slice(0, 120),
+      lastStatus: latest.status, unansweredCount: active.item.unansweredCount, messageCount: messages.length,
+      mode: mode.mode, inquiryId: active.item.inquiryId, inquiryStatus: statusLabels[active.item.status]
+    };
+  });
+}
+
+function staffChatRead_(args, rowsByUser, entries) {
+  var page;
+  if (args.op === 'list_conversations') {
+    var customers = Object.create(null);
+    readRows_(SHEETS.CUSTOMERS).forEach(function (row) { customers[row['LINEユーザーID']] = row; });
+    page = staffPage_(staffConversations_(rowsByUser, entries, customers), args, args.cursor,
+      function (item) { return item.lastMessageAt; }, function (item) { return item.lineUserId; });
+    return page ? { ok: true, result: 'ok', degraded: false, conversations: page.items, nextCursor: page.nextCursor } : staffError_('bad_request');
+  }
+  if (args.op === 'list_inquiries') {
+    page = staffPage_(entries.map(function (entry) { return entry.item; }), args, args.cursor,
+      function (item) { return item.receivedAt || ''; }, function (item) { return item.inquiryId; });
+    return page ? { ok: true, result: 'ok', inquiries: page.items, nextCursor: page.nextCursor } : staffError_('bad_request');
+  }
+  if (args.op === 'get_messages') {
+    var matching = args.inquiryId ? entries.filter(function (entry) { return entry.item.inquiryId === args.inquiryId; }) : entries;
+    if (args.inquiryId && !matching.length) return staffError_('conversation_not_found');
+    var messages = [].concat.apply([], matching.map(staffMessages_));
+    page = staffPage_(messages, args, args.before, function (m) { return m.at; }, function (m) { return m.messageId; });
+    return page ? { ok: true, result: 'ok', lineUserId: args.lineUserId, messages: page.items.reverse(),
+      hasMore: page.nextCursor !== null, nextCursor: page.nextCursor } : staffError_('bad_request');
+  }
+  var entry = entries.find(function (candidate) { return candidate.item.inquiryId === args.inquiryId; });
+  if (!entry) return staffError_('conversation_not_found');
+  var events = [entry.intake].concat(entry.events).map(function (event) {
+    var copy = Object.assign({}, event);
+    delete copy.__row;
+    delete copy.idempotencyKey;
+    delete copy.leaseUntil;
+    return copy;
+  });
+  page = staffPage_(events, args, args.before, function (event) { return event.at; }, function (event) { return event.id; });
+  return page ? { ok: true, result: 'ok', inquiry: entry.item, events: page.items.reverse(), nextCursor: page.nextCursor } : staffError_('bad_request');
+}
+
+function staffText_(text) {
+  return typeof text === 'string' && text.trim().length > 0 && text.length <= 5000 &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text);
+}
+
+function staffValidSentAt_(value) {
+  return value == null || (typeof value === 'string' && Date.parse(staffIso_(value)) <= Date.now());
+}
+
+function staffClosed_(item) {
+  return item.status === 'RESOLVED' || item.status === 'CANCELLED';
+}
+
+function staffConflict_(item) {
+  return Object.assign(staffError_('conflict'), { inquiry: item });
+}
+
+function staffChatApi_(args) {
+  var reads = ['list_conversations', 'get_messages', 'list_inquiries', 'get_inquiry'];
+  var writes = ['assign_inquiry', 'complete_inquiry', 'record_external_reply', 'send_reply', 'reconcile_reply'];
+  if (reads.indexOf(args.op) < 0 && writes.indexOf(args.op) < 0) return staffError_('bad_request');
+  var send = args.op === 'send_reply';
+  var explicit = args.inquiryId !== undefined || args.expectedUpdatedAt !== undefined || args.replyToMessageId !== undefined;
+  if ((args.inquiryId !== undefined && (typeof args.inquiryId !== 'string' || !/^INQ-\d{8}-\d{4,}$/.test(args.inquiryId))) ||
+      (args.op === 'get_inquiry' && !args.inquiryId) ||
+      (writes.indexOf(args.op) >= 0 && (!send || explicit) &&
+        (!args.inquiryId || typeof args.expectedUpdatedAt !== 'string' || !/^st_[0-9a-f]{18}$/.test(args.expectedUpdatedAt))) ||
+      (send && (!staffText_(args.text) || typeof args.idempotencyKey !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(args.idempotencyKey))) ||
+      (args.op === 'assign_inquiry' && args.assigneeId !== null && !staffActorId_(args.assigneeId)) ||
+      (args.op === 'record_external_reply' && ((args.text !== undefined && !staffText_(args.text)) ||
+        (args.externalRoute !== undefined && ['official_account_manager', 'other'].indexOf(args.externalRoute) < 0) ||
+        !staffValidSentAt_(args.sentAt)))) {
+    return staffError_('bad_request');
+  }
+  var result = withStaffLock_(function () {
+    var events = readStaffEvents_();
+    var rowsByUser = args.lineUserId ? Object.create(null) : inquiryRowsByUser_();
+    if (args.lineUserId) rowsByUser[args.lineUserId] = inquiryRowsOfUser_(args.lineUserId);
+    var rows = [].concat.apply([], Object.keys(rowsByUser).map(function (id) { return rowsByUser[id]; }));
+    var entries = staffCases_(rows, events);
+    if (reads.indexOf(args.op) >= 0) return staffChatRead_(args, rowsByUser, entries);
+    var previous = send && events.find(function (event) { return event.idempotencyKey === args.idempotencyKey; });
+    if (previous) return staffResumeReply_(args, previous);
+    var state = staffOperatorSnapshot_(args.lineUserId, rows);
+    var entry = entries.find(function (candidate) {
+      return candidate.item.inquiryId === (args.inquiryId || state.inquiryId);
+    });
+    if (!entry) return staffError_('conversation_not_found');
+    var item = entry.item;
+    if ((!send || explicit) && args.expectedUpdatedAt !== item.expectedUpdatedAt) return staffConflict_(item);
+    var active = staffActiveSend_(events, args.lineUserId);
+    if (args.op === 'reconcile_reply') return staffReconcileReply_(args, entry, active);
+    if (active) return staffError_('in_progress', true);
+    if (args.op === 'record_external_reply') return staffRecordExternal_(args, entry);
+    if (staffClosed_(item)) return staffError_('in_progress');
+    if (args.op === 'assign_inquiry') return staffAssign_(args, entry);
+    if (item.assigneeId && item.assigneeId !== args.actor) return staffError_('in_progress');
+    if (args.op === 'complete_inquiry') return staffComplete_(args, entry);
+    var target = args.replyToMessageId || item.replyToMessageId;
+    if ((explicit && !args.replyToMessageId) || target !== item.replyToMessageId ||
+        staffAnswered_(entry.events, target)) return explicit ? staffConflict_(item) : staffError_('in_progress');
+    if (state.degraded) return staffError_('state_unavailable', true);
+    if (state.mode !== 'operator') return staffError_('not_operator_mode');
+    if (!isPushAllowed_(args.lineUserId)) return staffError_('user_blocked');
+    if (!getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN)) return staffError_('not_configured');
+    return staffReserveReply_(args, entry, target);
+  });
+  if (!result.delivery) return result;
+  try {
+    return staffDeliverReply_(result.delivery, result.resent);
+  } catch (e) {
+    logWarn_('staff_api.reply_result_not_saved', {});
+    return Object.assign(staffReplyResult_(result.delivery, false, result.resent), staffError_('state_unavailable', true));
+  }
+}
+
+function staffMutationResult_(entry, event) {
+  writeStaffEvent_(event);
+  return { ok: true, result: 'changed', inquiry: staffInquiry_(entry.row, entry.events.concat(event)).item };
+}
+
+function staffAssign_(args, entry) {
+  var item = entry.item;
+  if (item.assigneeId === args.assigneeId) return { ok: true, result: 'unchanged', inquiry: item };
+  var event = newStaffEvent_(item, 'assignment', args.actor);
+  Object.assign(event, {
+    from: item.assigneeId, to: args.assigneeId, fromLegacyAssignee: item.assigneeId ? null : item.legacyAssignee,
+    fromStatus: item.status, toStatus: args.assigneeId ? 'IN_PROGRESS' : 'UNHANDLED'
+  });
+  return staffMutationResult_(entry, event);
+}
+
+function staffComplete_(args, entry) {
+  var event = newStaffEvent_(entry.item, 'completion', args.actor);
+  Object.assign(event, { fromStatus: entry.item.status, toStatus: 'RESOLVED' });
+  return staffMutationResult_(entry, event);
+}
+
+function staffRecordExternal_(args, entry) {
+  if (args.replyToMessageId !== entry.item.replyToMessageId) return staffConflict_(entry.item);
+  var event = newStaffEvent_(entry.item, 'external_reply', null);
+  Object.assign(event, {
+    channel: 'external', externalRoute: args.externalRoute || 'other',
+    senderIdentification: 'unavailable', recordedBy: args.actor,
+    sentAt: args.sentAt == null ? null : staffIso_(args.sentAt), status: 'sent', text: args.text || '',
+    replyToMessageId: args.replyToMessageId
+  });
+  return staffMutationResult_(entry, event);
+}
+
+function staffReserveReply_(args, entry, target) {
+  var item = entry.item;
+  var event = newStaffEvent_(item, 'reply', args.actor);
+  Object.assign(event, {
+    channel: 'web', text: args.text, idempotencyKey: args.idempotencyKey,
+    replyToMessageId: target, status: 'pending', updatedAt: event.at,
+    leaseUntil: Date.now() + STAFF_SEND_LEASE_MS,
+    from: item.assigneeId, to: item.assigneeId || args.actor,
+    fromStatus: item.status, toStatus: 'IN_PROGRESS'
+  });
+  writeStaffEvent_(event);
+  return { delivery: event, resent: false };
+}
+
+function staffReplyResult_(event, replayed, resent) {
+  var result = {
+    ok: event.status === 'sent', result: event.status === 'pending' ? 'unknown' : event.status,
+    replayed: replayed, resent: resent, message: staffMessage_(event), lineMessageIds: event.lineMessageIds || []
+  };
+  if (!result.ok) Object.assign(result, staffError_(event.errorCode || 'in_progress',
+    event.status === 'pending' || (event.status === 'unknown' && Date.now() - Date.parse(event.at) < STAFF_SEND_RETRY_MS)));
+  return result;
+}
+
+function staffResumeReply_(args, event) {
+  if (event.lineUserId !== args.lineUserId || event.actor !== args.actor || event.text !== args.text ||
+      (args.inquiryId !== undefined && event.inquiryId !== args.inquiryId) ||
+      (args.replyToMessageId !== undefined && event.replyToMessageId !== args.replyToMessageId)) {
+    return staffError_('idempotency_key_reused');
+  }
+  if (event.status === 'sent' || event.status === 'failed') return staffReplyResult_(event, true, false);
+  if (event.leaseUntil > Date.now()) return staffReplyResult_(event, true, false);
+  if (Date.now() - Date.parse(event.at) >= STAFF_SEND_RETRY_MS) {
+    return Object.assign(staffReplyResult_(event, true, false), staffError_('reconciliation_required'));
+  }
+  var rows = inquiryRowsOfUser_(args.lineUserId);
+  var state = staffOperatorSnapshot_(args.lineUserId, rows);
+  if (state.degraded || state.mode !== 'operator' || !isPushAllowed_(args.lineUserId) ||
+      !rows.some(function (row) { return row['受付ID'] === event.inquiryId; })) {
+    return Object.assign(staffReplyResult_(event, true, false), staffError_('reconciliation_required'));
+  }
+  event.status = 'pending';
+  event.leaseUntil = Date.now() + STAFF_SEND_LEASE_MS;
+  event.updatedAt = new Date().toISOString();
+  writeStaffEvent_(event);
+  return { delivery: event, resent: true };
+}
+
+function staffDeliverReply_(event, resent) {
+  var outcome;
+  try {
+    var retryKey = deterministicUuid_('staff-reply:' + event.id);
+    var sent = pushMessage_(event.lineUserId, event.text, retryKey, true);
+    var messages = Array.isArray(sent.body.sentMessages) ? sent.body.sentMessages : [];
+    outcome = {
+      status: 'sent', sentAt: sent.duplicated ? null : new Date().toISOString(),
+      lineRequestId: sent.acceptedId || sent.requestId || null,
+      lineMessageIds: messages.map(staffLineMessageId_).filter(Boolean), errorCode: null
+    };
+  } catch (e) {
+    var rejected = !resent && e instanceof LineApiError && e.status >= 400 && e.status < 500 && e.status !== 409;
+    outcome = { status: rejected ? 'failed' : 'unknown', errorCode: rejected ? 'line_rejected' : 'line_result_unknown' };
+  }
+  return withStaffLock_(function () {
+    var recorded = readStaffEvents_().find(function (candidate) { return candidate.id === event.id; });
+    if (!recorded || recorded.status !== 'pending' || recorded.leaseUntil !== event.leaseUntil) {
+      return Object.assign(staffError_('state_unavailable', true), { result: 'unknown' });
+    }
+    Object.assign(recorded, outcome, { updatedAt: new Date().toISOString(), leaseUntil: 0 });
+    writeStaffEvent_(recorded);
+    return staffReplyResult_(recorded, false, resent);
+  });
+}
+
+function staffReconcileReply_(args, entry, active) {
+  if (typeof args.replyMessageId !== 'string' || ['sent', 'failed'].indexOf(args.outcome) < 0 ||
+      !staffValidSentAt_(args.sentAt) || (args.sentAt != null && args.outcome !== 'sent')) return staffError_('bad_request');
+  if (!active || active.inquiryId !== entry.item.inquiryId || active.id !== args.replyMessageId ||
+      active.leaseUntil > Date.now()) return staffConflict_(entry.item);
+  Object.assign(active, {
+    status: args.outcome, updatedAt: new Date().toISOString(), leaseUntil: 0,
+    sentAt: args.sentAt == null ? null : staffIso_(args.sentAt), errorCode: args.outcome === 'failed' ? 'confirmed_not_sent' : null,
+    reconciledBy: args.actor
+  });
+  writeStaffEvent_(active);
+  return { ok: true, result: 'changed', inquiry: staffInquiry_(entry.row, entry.events).item, message: staffMessage_(active) };
+}

@@ -111,4 +111,5 @@ function clearConversationStates_(userId) {
   cache.remove('rsv:' + userId);
   cache.remove('inq:' + userId);
   cache.remove('last:' + userId);
+  cache.remove('last:' + userId + ':source');
 }

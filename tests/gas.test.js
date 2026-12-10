@@ -572,7 +572,8 @@ test('setupSheets は既存データを保持し、不足列・設定行のみ�
   assert.deepEqual([...r.columns['送信ログ']], ['冪等キー', 'イベントID', '再試行回数']);
   assert.deepEqual([...r.columns['予約管理']], ['集合場所', '注意事項', '最終イベント日時']);
   settingsBefore.forEach((row, i) => assert.deepEqual(env.sheets['LINE設定'].data[i].slice(0, 3), row));
-  assert.deepEqual([...r.idKeys], ['V2_RESERVATION_CONFIRM_URL', 'FAQ_PAGE_URL', 'RESERVATION_CHECK_MODE']);
+  assert.deepEqual([...r.idKeys], ['V2_RESERVATION_CONFIRM_URL', 'FAQ_PAGE_URL', 'RESERVATION_CHECK_MODE',
+    'CHAT_API_SECRET', 'GAS_OPERATOR_API_SECRET']);
   assert.equal(r.missingSheets.length, 0);
   // 2回目は何も追加しない
   const r2 = env.ctx.setupSheets_();

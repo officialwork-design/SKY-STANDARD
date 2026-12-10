@@ -188,10 +188,11 @@ function reserveInquiryIdForEvent_(eventId) {
 /** 「担当者に送る」：直前の未一致メッセージを「その他のお問い合わせ」として受け付け、有人対応へ */
 function handoffLastMessage_(ev, userId) {
   var cache = CacheService.getScriptCache();
-  var last = userId ? cache.get('last:' + userId) : null;
+  var source = userId && JSON.parse(cache.get('last:' + userId + ':source') || 'null');
+  var last = source ? source.text : userId && cache.get('last:' + userId);
   if (!last) return replyMessage_(ev.replyToken, buildInquiryCategoryMessage_());
   return handoffToOperator_(ev, userId, { category: INQUIRY_CATEGORIES['5'].label, content: last,
-    note: '自動応答で未一致→担当者に送る', ack: 'inquiry' });
+    note: '自動応答で未一致→担当者に送る', ack: 'inquiry', source: source || {} });
 }
 
 /** 受付完了の文面（種類別）。受付IDを必ず含める */

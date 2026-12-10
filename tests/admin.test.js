@@ -161,7 +161,8 @@ test('シート補完: SPREADSHEET_ID を起動用プロパティに保存し、
   const idAfter = e.sheets['ID管理'].data;
   assert.equal(JSON.stringify(idAfter.slice(0, JSON.parse(id).length)), id, '既存の行は変更しない');
   assert.deepEqual(idAfter.slice(JSON.parse(id).length).map((row) => row.slice(0, 2)), [
-    ['V2_RESERVATION_CONFIRM_URL', ''], ['FAQ_PAGE_URL', ''], ['RESERVATION_CHECK_MODE', '']
+    ['V2_RESERVATION_CONFIRM_URL', ''], ['FAQ_PAGE_URL', ''], ['RESERVATION_CHECK_MODE', ''],
+    ['CHAT_API_SECRET', ''], ['GAS_OPERATOR_API_SECRET', '']
   ], '不足しているキーを空欄で追加');
 });
 
@@ -174,7 +175,8 @@ test('シート補完: ID管理に不足キーがあれば行を追加（既存�
   const after = e.sheets['ID管理'].data;
   before.forEach((r, i) => assert.deepEqual(after[i], r));
   const added = after.slice(before.length).map((r) => r[0]);
-  assert.deepEqual(added.sort(), ['CHARTER_URL', 'FAQ_PAGE_URL', 'RESERVATION_API_KEY', 'RESERVATION_CHECK_MODE', 'V2_RESERVATION_CONFIRM_URL']);
+  assert.deepEqual(added.sort(), ['CHARTER_URL', 'CHAT_API_SECRET', 'FAQ_PAGE_URL', 'GAS_OPERATOR_API_SECRET',
+    'RESERVATION_API_KEY', 'RESERVATION_CHECK_MODE', 'V2_RESERVATION_CONFIRM_URL']);
   assert.equal(after.find((r) => r[0] === 'RESERVATION_API_KEY')[2], '秘密情報');
 });
 
