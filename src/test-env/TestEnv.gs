@@ -78,9 +78,10 @@ function runGroupNotificationTest() {
 /** 署名付きのスタッフ予約通知は、専用テストのビルドにだけルートを持つ。 */
 function groupNotificationTestRoute_(event, adminBase, groupId) {
   if (event.safeSnapshot.test !== true) return null;
+  var recipientKey = getProp_('GROUP_NOTIFICATION_TEST_RECIPIENT_KEY');
   if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'OFF' ||
       !GROUP_LINE_ID_PATTERN.test(groupId) ||
-      getProp_('GROUP_NOTIFICATION_TEST_RECIPIENT_KEY') !== event.recipientKey ||
+      recipientKey !== event.recipientKey ||
       !adminBase.endsWith('/admin/payjp-test/reservation') ||
       !RESERVATION_ID_V2_PATTERN.test(event.safeSnapshot.number)) return null;
   return { groupId: groupId, enabled: true, events: ['REQUEST_RECEIVED', 'REQUEST_APPROVED'], scopes: [{}] };

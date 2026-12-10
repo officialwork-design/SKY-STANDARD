@@ -72,6 +72,7 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  var receivedAt = Date.now();
   var raw = e && e.postData ? String(e.postData.contents || '') : '';
   var req;
   try {
@@ -88,7 +89,7 @@ function doPost(e) {
     if (req.kind === 'line_webhook') return jsonOut_(handleRelayedWebhook_(req));
     if (req.kind === 'liff_api') return jsonOut_(handleLiffApi_(req));
     if (req.kind === 'reservation_event') return jsonOut_(handleReservationEvent_(req));
-    if (req.kind === 'group_notification') return jsonOut_(handleGroupNotification_(req));
+    if (req.kind === 'group_notification') return jsonOut_(handleGroupNotification_(req, receivedAt));
     return jsonOut_({ ok: false, error: 'unknown_kind' });
   } catch (err) {
     if (err instanceof ConfigError) {

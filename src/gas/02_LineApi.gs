@@ -76,6 +76,7 @@ function lineFetch_(method, path, payload, opts) {
   }
   var base = opts.dataApi ? APP.LINE_DATA_API_BASE : APP.LINE_API_BASE;
   var res;
+  if (opts.canSend && !opts.canSend()) return null;
   try {
     res = UrlFetchApp.fetch(base + path, params);
   } catch (e) {
@@ -157,13 +158,14 @@ function replyMessage_(replyToken, messages) {
 
 /**
  * プッシュメッセージ。retryKey（UUID）を指定すると LINE 側でも重複送信が防止される。
+ * canSend を指定した場合、HTTP 呼び出し直前に再判定し、許可されなければ null を返す。
  */
-function pushMessage_(to, messages, retryKey, groupDelivery, token) {
+function pushMessage_(to, messages, retryKey, groupDelivery, token, canSend) {
   if (!to) throw new Error('送信先が未指定です');
   return lineFetch_('post', '/v2/bot/message/push', {
     to: to,
     messages: normalizeMessages_(messages)
-  }, { retryKey: retryKey, groupDelivery: groupDelivery, token: token });
+  }, { retryKey: retryKey, groupDelivery: groupDelivery, token: token, canSend: canSend });
 }
 
 /** プロフィール取得（失敗時 null） */

@@ -113,6 +113,6 @@ BACK の `NotificationDelivery` と `NotificationDeliveryAttempt` を正本と�
 | 搭乗前日 | `FLIGHT_REMINDER` | BACK の現行 LINE 経路は顧客専用。運営向け配信行の作成が必要 |
 | 天候・運航中止 | `FLIGHT_CANCELLED` | 天候中止確定時に起票。同時に返金が確定した場合は `refund` と `refundType` を載せる |
 
-`safeSnapshot` の表示必須項目は `number`、`flightAt`、`passengers`、`total`。`plan`、`options: [{name, quantity}]`、`paymentAmount`、`refund`、`refundType`（`全額` または `一部`）、`cancelled` も表示に使う。地域・運航会社でルーティングする場合は BACK が `regionId` と `operatorId` を追加する必要がある。`region` と変更の `before` / `after` は任意。GAS は列挙した表示項目だけを使う。BACK は表示用項目をカタログ値・予約項目から組み立てる。金額は JPY の数字列、日時は ISO 8601（表示は JST）。
+`safeSnapshot` の表示必須項目は `number`、`flightAt`、`passengers`、`total`。`plan`、`options: [{name, quantity}]`、`paymentAmount`、`refund`、`refundType`（`全額` または `一部`）、`cancelled` も表示に使う。地域・運航会社でルーティングする場合は BACK が `regionId` と `operatorId` を追加する必要がある。`region` と変更の `before` / `after` は任意。GAS は列挙した表示項目だけを使う。BACK は表示用項目をカタログ値・予約項目から組み立てる。金額は JPY の数字列。運営向け `group_notification` の `occurredAt` と `safeSnapshot.flightAt` は実在する UTC 日時の `YYYY-MM-DDTHH:mm:ss.sssZ` 形式（`Date.toISOString()`）。表示は JST。
 
 テスト用の合成予約は既存の GAS 送信ログに記録する。操作手順は [README](../README.md#運営-line-グループ通知) を参照。

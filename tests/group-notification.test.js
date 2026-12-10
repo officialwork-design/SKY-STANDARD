@@ -2,9 +2,10 @@
 
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
-const { createGasEnv } = require('./helpers/gas-env');
+const { createGasEnv, reservationEnvelope } = require('./helpers/gas-env');
 
 const group = 'C' + '1'.repeat(32);
 const testGroup = 'C' + 'a'.repeat(32);
@@ -13,6 +14,9 @@ const eventId = 'c' + 'b'.repeat(24);
 const adminBase = 'https://admin.example.com/admin/reservations';
 const key = crypto.randomUUID();
 const secret = 'mock-secret';
+const operationsKey = 'cmx30fzvt0001s601z0d14aew';
+const staffDenied = { outcome: 'FAILED', error: 'STAFF_LIVE_NOT_PERMITTED' };
+const hour = 60 * 60 * 1000;
 
 function setup(types = ['REQUEST_RECEIVED'], options = {}) {
   const route = { groupId: group, enabled: true, events: types, scopes: [{ regionId: 'tokyo', operatorId: 'operator-a' }] };
@@ -28,10 +32,7 @@ function setup(types = ['REQUEST_RECEIVED'], options = {}) {
     }
   });
   env.ctx.SpreadsheetApp.flush = () => {};
-  const routeHash = crypto.createHash('sha256').update(JSON.stringify(['group-notification-v2', group, adminBase])).digest();
-  routeHash[6] = (routeHash[6] & 0x0f) | 0x40;
-  routeHash[8] = (routeHash[8] & 0x3f) | 0x80;
-  const routeVersion = routeHash.subarray(0, 16).toString('hex').replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+  const routeVersion = routeUuid(['group-notification-v2', group, adminBase]);
   const payload = {
     payloadVersion: 1, channel: 'LINE', audience: 'OPERATIONS', type: 'REQUEST_RECEIVED',
     reservationId: id, eventId, eventKey: id + ':REQUEST_RECEIVED', occurredAt: new Date().toISOString(),
@@ -40,14 +41,42 @@ function setup(types = ['REQUEST_RECEIVED'], options = {}) {
       regionId: 'tokyo', region: '東京', operatorId: 'operator-a', plan: '東京夜景周遊', options: [{ name: '花束', quantity: 2 }],
       customer: { name: 'PRIVATE NAME', email: 'private@example.com' }, managementReason: 'PRIVATE REASON' }
   };
-  function request(data = payload) {
-    const ts = Date.now();
+  function request(data = payload, signingSecret = secret, ts = Date.now()) {
     const raw = JSON.stringify(data);
-    const sig = crypto.createHmac('sha256', secret).update('group_notification.v1.' + ts + '.' + raw).digest('hex');
+    const sig = crypto.createHmac('sha256', signingSecret).update('group_notification.v1.' + ts + '.' + raw).digest('hex');
     return { kind: 'group_notification', ts, payload: raw, sig };
   }
   return { env, payload, request, route };
 }
+
+test('operations deployment guide names the version reported by the GAS web app', () => {
+  const { env } = setup();
+  const health = JSON.parse(env.ctx.doGet().getContent());
+  const guide = fs.readFileSync(path.join(__dirname, '../docs/deployment-group-notification-20261210.md'), 'utf8');
+  const expectedBuild = guide.match(/Web アプリ版表示で `([^`]+)` を確認する/);
+  assert.ok(expectedBuild, 'deployment guide must record the expected web app build');
+  assert.equal(expectedBuild[1], health.build);
+});
+
+test('staff LIVE deployment guide names the version reported by the GAS web app', () => {
+  const { env } = setup();
+  const { build } = JSON.parse(env.ctx.doGet().getContent());
+  const guide = fs.readFileSync(path.join(__dirname, '../docs/deployment-staff-live-notification-20261210.md'), 'utf8');
+  assert.equal(guide.match(/メイン GAS の `\/exec` の build `([^`]+)` を確認する/)?.[1], build);
+});
+
+test('LIFF deployment guide matches the GAS build and both static asset versions', () => {
+  const { env } = setup();
+  const { build } = JSON.parse(env.ctx.doGet().getContent());
+  const guide = fs.readFileSync(path.join(__dirname, '../docs/deployment.md'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '../src/web/booking/index.html'), 'utf8');
+  assert.equal(guide.match(/GAS のビルド ID は `([^`]+)`/)?.[1], build);
+  const staticVersion = guide.match(/LIFF の静的ファイル版は `([^`]+)`/)?.[1];
+  assert.ok(staticVersion, 'deployment guide must record the LIFF static asset version');
+  for (const file of ['app.js', 'style.css']) {
+    assert.ok(html.includes(`"${file}?v=${staticVersion}"`), `${file} must use the documented static asset version`);
+  }
+});
 
 test('group webhook is disabled by default and permits only signed, scoped operations delivery', () => {
   const { env, payload, request, route } = setup();
@@ -71,20 +100,21 @@ test('group webhook is disabled by default and permits only signed, scoped opera
   assert.equal(env.linePosts('/message/push').length, 0);
 });
 
-test('production requires a valid test group exclusion and rejects it in operations routes', () => {
+test('production allows no dedicated test group and validates an optional exclusion', () => {
   const { env, payload, request, route } = setup();
   assert.equal(env.props.GROUP_NOTIFICATION_TEST, undefined);
   env.props.GROUP_NOTIFICATION_LIVE = 'ON';
-  for (const value of ['', 'invalid-group-id']) {
-    env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = value;
-    assert.equal(env.doPost(request()).error, 'GROUP_CONFIGURATION_INVALID');
-  }
+  env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = 'invalid-group-id';
+  assert.equal(env.doPost(request()).error, 'GROUP_CONFIGURATION_INVALID');
   env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
   const groupId = testGroup.toUpperCase();
   env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ [payload.recipientKey]: { ...route, groupId } });
   assert.equal(env.doPost(request({ ...payload, routeVersion: env.ctx.groupNotificationRouteVersion_(groupId, adminBase) })).error,
     'GROUP_CONFIGURATION_INVALID');
   assert.equal(env.linePosts('/message/push').length, 0);
+  delete env.props.GROUP_NOTIFICATION_TEST_GROUP_ID;
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ [payload.recipientKey]: route });
+  assert.equal(env.doPost(request()).outcome, 'ACCEPTED');
 });
 
 test('BACK retry preserves the group, payload and retry UUID; only 409 with acceptance ID confirms delivery', () => {
@@ -530,3 +560,352 @@ test('group adapter distinguishes a transient rate limit from monthly quota', ()
   assert.equal(quota.outcome, 'FAILED');
   assert.equal(quota.error, 'LINE_QUOTA');
 });
+
+function routeUuid(parts) {
+  const hash = crypto.createHash('sha256').update(JSON.stringify(parts)).digest();
+  hash[6] = (hash[6] & 0x0f) | 0x40;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  return hash.subarray(0, 16).toString('hex').replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+}
+
+function staffLiveFixture(options, now = Date.now()) {
+  const { env, payload, route, request } = setup(['REQUEST_RECEIVED', 'REQUEST_APPROVED'], options);
+  env.ctx.Date = class extends Date {
+    static now() { return now; }
+  };
+  Object.assign(env.props, {
+    GROUP_NOTIFICATION_LIVE: 'ON',
+    GROUP_NOTIFICATION_STAFF_LIVE_FROM: new Date(now).toISOString(),
+    GROUP_NOTIFICATION_STAFF_LIVE_UNTIL: new Date(now + hour).toISOString(),
+    GROUP_NOTIFICATION_ROUTES: JSON.stringify({ [operationsKey]: route })
+  });
+  delete env.props.GROUP_NOTIFICATION_TEST_GROUP_ID;
+  const event = {
+    ...payload, occurredAt: new Date(now).toISOString(), routingPolicyVersion: 7, recipientKey: 'staff-live-line',
+    safeSnapshot: { ...payload.safeSnapshot, total: '50', staffLive: true, test: true }
+  };
+  return { env, event, payload, route, now, request: (data = event, signingSecret = secret, ts = now) =>
+    request(data, signingSecret, ts) };
+}
+
+test('staff LIVE rejects signed impossible dates and noncanonical UTC timestamps inside the window', () => {
+  const now = Date.parse('2030-03-02T00:30:00.000Z');
+  const { env, event, request } = staffLiveFixture(undefined, now);
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = '2030-03-02T00:00:00.000Z';
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = '2030-03-02T01:00:00.000Z';
+  for (const occurredAt of [
+    '2030-02-30T00:20:00Z', '2030-02-30T00:20:00.000Z', '2030-03-01T24:00:00.000Z',
+    '2030-03-02T00:20:00Z', '2030-03-02T00:20:00.0Z', '2030-03-02T00:20:00.0000Z',
+    '2030-03-02T00:20:00.000', '2030-03-02T09:20:00.000+09:00', '2030-03-02T00:20:00.000Z\n'
+  ]) {
+    assert.deepEqual(env.doPost(request({ ...event, occurredAt })), staffDenied, JSON.stringify(occurredAt));
+  }
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.doPost(request({ ...event, occurredAt: '2030-03-02T00:20:00.000Z' })).outcome, 'ACCEPTED');
+  assert.equal(env.linePosts('/message/push').length, 1);
+});
+
+test('ordinary group notifications reject noncanonical and impossible event and flight timestamps', () => {
+  const { env, payload, request } = setup();
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  const invalidEvent = { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
+  for (const value of ['2030-02-30T00:20:00.000Z', '2030-03-02T00:20:00Z', '2030-03-02T00:20:00.000+00:00']) {
+    assert.deepEqual(env.doPost(request({ ...payload, occurredAt: value })), invalidEvent, value);
+    assert.deepEqual(env.doPost(request({ ...payload, safeSnapshot: { ...payload.safeSnapshot, flightAt: value } })),
+      invalidEvent, value);
+  }
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.doPost(request()).outcome, 'ACCEPTED');
+});
+
+test('legacy reservation webhook remains stopped while LIVE is OFF and rejects staff LIVE identifiers while ON', () => {
+  const { env, event } = staffLiveFixture();
+  const legacy = {
+    eventId: 'legacy-stopped', eventType: 'BOOKING_RECEIVED',
+    reservation: { reservationId: 'SKY-20300101-ABC123', lineUserId: 'U' + 'c'.repeat(32) }
+  };
+  env.props.GROUP_NOTIFICATION_LIVE = 'OFF';
+  assert.deepEqual(env.doPost(reservationEnvelope(legacy, secret)), { ok: false, error: 'delivery_disabled' });
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  for (const identifiers of [
+    { staffLive: true }, { safeSnapshot: { staffLive: true } },
+    { routingPolicyVersion: 7 }, { recipientKey: event.recipientKey }
+  ]) {
+    assert.deepEqual(env.doPost(reservationEnvelope({ ...legacy, ...identifiers }, secret)),
+      { ok: false, error: 'staff_live_route_unavailable' });
+  }
+  assert.equal(env.rows('予約管理').length, 0);
+  assert.equal(env.rows('送信ログ').length, 0);
+  assert.equal(env.fetchCalls.length, 0);
+});
+
+test('staff LIVE requires the main signing key and rejects delivery from the isolated test build', () => {
+  const { env, event, request } = staffLiveFixture();
+  assert.equal(env.doPost(request(event, 'obsolete-test-key')).error, 'GROUP_REQUEST_UNAUTHORIZED');
+  delete env.props.RESERVATION_WEBHOOK_SECRET;
+  assert.equal(env.doPost(request()).error, 'GROUP_REQUEST_UNAUTHORIZED');
+  assert.equal(env.fetchCalls.length, 0);
+
+  const isolated = staffLiveFixture({ testBuild: true });
+  assert.equal(isolated.env.doPost(isolated.request()).error, 'GROUP_CONFIGURATION_INVALID');
+  isolated.env.props.GROUP_NOTIFICATION_LIVE = 'OFF';
+  isolated.env.props.GROUP_NOTIFICATION_TEST = 'ON';
+  assert.deepEqual(isolated.env.doPost(isolated.request()), staffDenied);
+  assert.equal(isolated.env.fetchCalls.length, 0);
+});
+
+test('staff LIVE rejects missing, invalid, reversed and oversized UTC windows', () => {
+  const now = Date.parse('2030-03-02T00:30:00.000Z');
+  const { env, request } = staffLiveFixture(undefined, now);
+  for (const name of ['GROUP_NOTIFICATION_STAFF_LIVE_FROM', 'GROUP_NOTIFICATION_STAFF_LIVE_UNTIL']) {
+    const original = env.props[name];
+    delete env.props[name];
+    assert.deepEqual(env.doPost(request()), staffDenied, name);
+    for (const value of [
+      '', 'invalid', original.replace('03-02', '02-30'), original.replace('.000', ''),
+      original.replace('.000', '.0'), original.replace('.000', '.0000'), original.slice(0, -1),
+      original.replace('Z', '+00:00'), ` ${original}`, `${original}\n`
+    ]) {
+      env.props[name] = value;
+      assert.deepEqual(env.doPost(request()), staffDenied, `${name}=${JSON.stringify(value)}`);
+    }
+    env.props[name] = original;
+  }
+  for (const [from, until] of [
+    [now, now - 1],
+    [now, now],
+    [now, now + 3 * hour + 1],
+    [now - 3 * hour, now + 1]
+  ]) {
+    env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = new Date(from).toISOString();
+    env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(until).toISOString();
+    assert.deepEqual(env.doPost(request()), staffDenied);
+  }
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = new Date(now).toISOString();
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(now + 3 * hour).toISOString();
+  env.props.GROUP_NOTIFICATION_LIVE = 'OFF';
+  assert.deepEqual(env.doPost(request()), staffDenied);
+  assert.equal(env.fetchCalls.length, 0);
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  assert.equal(env.doPost(request()).outcome, 'ACCEPTED');
+  assert.equal(env.fetchCalls.length, 1);
+  assert.equal(env.linePosts('/message/push')[0].json.to, group);
+});
+
+test('signed WEB staff LIVE webhook cannot backfill an event raised before GAS opened', () => {
+  const { env, event, request, now } = staffLiveFixture();
+  const until = now + hour;
+  let receivedAt = now;
+  env.ctx.Date = class extends Date {
+    static now() { return receivedAt; }
+  };
+  // WEB has already opened and signs the event as raised, even on a later attempt.
+  delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM;
+  delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL;
+  assert.deepEqual(env.doPost(request(event, secret, receivedAt)), staffDenied);
+
+  receivedAt += 1;
+  const occurredAt = new Date(receivedAt).toISOString();
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = occurredAt;
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(until).toISOString();
+  const lateRequest = request(event, secret, receivedAt);
+  assert.equal(JSON.parse(lateRequest.payload).occurredAt, event.occurredAt);
+  assert.deepEqual(env.doPost(lateRequest), staffDenied);
+  const inWindow = { ...event, occurredAt };
+  assert.equal(env.doPost({ ...lateRequest, payload: JSON.stringify(inWindow) }).error, 'GROUP_REQUEST_UNAUTHORIZED');
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.doPost(request(inWindow, secret, receivedAt)).outcome, 'ACCEPTED');
+  assert.equal(env.linePosts('/message/push').length, 1);
+});
+
+test('staff LIVE includes the UTC endpoints and rejects late arrivals or invalid event timestamps', () => {
+  const { env, event, request, now } = staffLiveFixture();
+  const until = now + hour;
+  let receivedAt = until;
+  env.ctx.Date = class extends Date {
+    static now() { return receivedAt; }
+  };
+  for (const occurredAt of [undefined, 'invalid', new Date(now - 1).toISOString(), new Date(until + 1).toISOString()]) {
+    assert.deepEqual(env.doPost(request({ ...event, occurredAt }, secret, receivedAt)), staffDenied);
+  }
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.doPost(request({ ...event, occurredAt: new Date(until).toISOString() }, secret, receivedAt)).outcome,
+    'ACCEPTED');
+  receivedAt += 1;
+  assert.deepEqual(env.doPost(request(event, secret, receivedAt)), staffDenied);
+  assert.equal(env.fetchCalls.length, 1);
+});
+
+test('staff LIVE requires every identifier and resolves only the existing SS operations route', () => {
+  const { env, event, payload, route, request } = staffLiveFixture();
+  for (const altered of [
+    { ...event, routingPolicyVersion: undefined },
+    { ...event, routingPolicyVersion: 2 },
+    { ...event, safeSnapshot: { ...event.safeSnapshot, staffLive: undefined } },
+    { ...event, safeSnapshot: { ...event.safeSnapshot, staffLive: 'true' } },
+    { ...event, safeSnapshot: { ...event.safeSnapshot, test: undefined } },
+    { ...event, safeSnapshot: { ...event.safeSnapshot, test: false } },
+    { ...event, safeSnapshot: { ...event.safeSnapshot, number: 'TEST-1' } },
+    { ...event, recipientKey: undefined },
+    { ...event, recipientKey: payload.recipientKey },
+    { ...event, staffLive: true },
+    { ...event, type: 'REQUEST_REJECTED', eventKey: id + ':REQUEST_REJECTED' }
+  ]) {
+    assert.deepEqual(env.doPost(request(altered)), staffDenied);
+  }
+  assert.equal(env.doPost(request({ ...event, routeVersion: crypto.randomUUID() })).error, 'GROUP_ROUTE_UNAVAILABLE');
+  assert.equal(env.doPost(request({ ...event, safeSnapshot: { ...event.safeSnapshot, operatorId: 'other' } })).error,
+    'GROUP_ROUTE_UNAVAILABLE');
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ [operationsKey]: { ...route, enabled: false } });
+  assert.equal(env.doPost(request()).error, 'GROUP_ROUTE_UNAVAILABLE');
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'tokyo-a': route });
+  assert.equal(env.doPost(request()).error, 'GROUP_ROUTE_UNAVAILABLE');
+  env.props.GROUP_NOTIFICATION_ROUTES = JSON.stringify({ 'staff-live-line': route });
+  assert.equal(env.doPost(request()).error, 'GROUP_CONFIGURATION_INVALID');
+  assert.equal(env.fetchCalls.length, 0);
+});
+
+test('normal operations events keep their route, retry key and message with the staff window closed or open', () => {
+  const { env, payload, request, now } = staffLiveFixture();
+  const normal = { ...payload, recipientKey: operationsKey };
+  for (const partial of [
+    { ...normal, safeSnapshot: { ...normal.safeSnapshot, staffLive: false } },
+    { ...normal, routingPolicyVersion: 7 },
+    { ...normal, recipientKey: 'staff-live-line' }
+  ]) {
+    assert.deepEqual(env.doPost(request(partial)), staffDenied);
+  }
+  assert.equal(env.doPost(request({ ...normal, safeSnapshot: { ...normal.safeSnapshot, test: true } })).error,
+    'GROUP_ROUTE_UNAVAILABLE');
+  assert.equal(env.fetchCalls.length, 0);
+  delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL;
+  assert.equal(env.doPost(request(normal)).outcome, 'ACCEPTED');
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(now + hour).toISOString();
+  assert.equal(env.doPost(request({ ...normal, routingPolicyVersion: 2 })).outcome, 'ACCEPTED');
+  for (const call of env.linePosts('/message/push')) {
+    assert.equal(call.json.to, group);
+    assert.equal(call.params.headers['X-Line-Retry-Key'], key);
+    assert.match(call.json.messages[0].text, /^【新規予約受付】/);
+  }
+});
+
+test('staff LIVE retries 429, 5xx and network failures with the same event key and uses separate text for approval', () => {
+  const { env, event, request } = staffLiveFixture();
+  const results = [
+    { code: 429, body: '{}', headers: { 'Retry-After': '90' } },
+    { code: 503, body: '{}' },
+    new Error('simulated lost LINE response'),
+    { code: 409, body: '{}', headers: { 'X-Line-Accepted-Request-Id': 'receipt-accepted' } },
+    { code: 200, body: '{}' }
+  ];
+  env.setFetch(() => {
+    const next = results.shift();
+    if (next instanceof Error) throw next;
+    return next;
+  });
+  assert.equal(env.doPost(request(event)).delayMs, 90000);
+  assert.equal(env.doPost(request(event)).outcome, 'RETRY');
+  assert.equal(env.doPost(request(event)).error, 'LINE_NETWORK_ERROR');
+  assert.equal(env.doPost(request({ ...event, retryKey: crypto.randomUUID() })).acceptedId, 'receipt-accepted');
+  const approval = { ...event, type: 'REQUEST_APPROVED', eventId: 'c' + 'd'.repeat(24),
+    eventKey: id + ':REQUEST_APPROVED' };
+  assert.equal(env.doPost(request(approval)).outcome, 'ACCEPTED');
+  const pushes = env.linePosts('/message/push');
+  assert.equal(pushes.length, 5);
+  const receiptKey = routeUuid(['group-notification-staff-live-v1', event.eventId, id, event.type]);
+  const approvalKey = routeUuid(['group-notification-staff-live-v1', approval.eventId, id, approval.type]);
+  assert.deepEqual(pushes.map(call => call.params.headers['X-Line-Retry-Key']),
+    [receiptKey, receiptKey, receiptKey, receiptKey, approvalKey]);
+  for (const call of pushes.slice(0, 4)) assert.deepEqual(call.json, pushes[0].json);
+  for (const call of pushes) {
+    assert.equal(call.json.to, group);
+    assert.match(call.json.messages[0].text, /^【テスト予約】/);
+    assert.match(call.json.messages[0].text, /予約番号：SS-20300101-AB2CD3/);
+    assert.ok(call.json.messages[0].text.includes('予約ID：' + id));
+    assert.match(call.json.messages[0].text, /合計金額：50円/);
+  }
+  assert.match(pushes[0].json.messages[0].text, /【新規予約受付】[\s\S]*状態：承認待ち/);
+  assert.match(pushes[4].json.messages[0].text, /【予約確定】[\s\S]*状態：予約確定/);
+});
+
+test('staff LIVE returns UNKNOWN for an unverified conflict', () => {
+  const { env, request } = staffLiveFixture();
+  env.setFetch(() => ({ code: 409, body: '{}' }));
+  assert.equal(env.doPost(request()).error, 'LINE_CONFLICT_UNVERIFIED');
+  assert.equal(env.linePosts('/message/push').length, 1);
+});
+
+test('LINE accepts a staff event once even when the response is lost and the delivery row is recreated', () => {
+  const { env, event, request } = staffLiveFixture();
+  const acceptedKeys = new Set();
+  env.setFetch((url, params) => {
+    assert.ok(url.endsWith('/message/push'));
+    const retryKey = params.headers['X-Line-Retry-Key'];
+    if (acceptedKeys.has(retryKey)) {
+      return { code: 409, body: '{}', headers: { 'X-Line-Accepted-Request-Id': 'previous-acceptance' } };
+    }
+    acceptedKeys.add(retryKey);
+    throw new Error('simulated response lost after acceptance');
+  });
+
+  assert.equal(env.doPost(request()).error, 'LINE_NETWORK_ERROR');
+  const duplicate = env.doPost(request({ ...event, retryKey: crypto.randomUUID() }));
+  assert.equal(duplicate.outcome, 'ACCEPTED');
+  assert.equal(duplicate.acceptedId, 'previous-acceptance');
+  assert.equal(env.linePosts('/message/push').length, 2);
+  assert.equal(acceptedKeys.size, 1);
+});
+
+for (const scenario of ['window expires at lock', 'window closes during preparation', 'window becomes invalid during preparation',
+  'LIVE stops during preparation', 'window moves forward during preparation', 'window expires before retry']) {
+  test(`staff LIVE makes no further LINE call when ${scenario}`, () => {
+    const fixture = staffLiveFixture();
+    const { env, request } = fixture;
+    let now = fixture.now;
+    const deadline = now + 1;
+    const event = { ...fixture.event };
+    if (scenario.startsWith('window expires')) {
+      env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = new Date(deadline).toISOString();
+    }
+    env.ctx.Date = class extends Date {
+      static now() { return now; }
+    };
+    let locked = false;
+    let lockAttempts = 0;
+    env.ctx.LockService.getScriptLock = () => ({
+      tryLock() {
+        lockAttempts++;
+        if (scenario === 'window expires at lock') now = deadline + 1;
+        locked = true;
+        return true;
+      },
+      releaseLock() { locked = false; }
+    });
+    const normalize = env.ctx.normalizeMessages_;
+    env.ctx.normalizeMessages_ = messages => {
+      if (scenario === 'window closes during preparation') delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL;
+      if (scenario === 'window becomes invalid during preparation') env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL += ' ';
+      if (scenario === 'LIVE stops during preparation') env.props.GROUP_NOTIFICATION_LIVE = 'OFF';
+      if (scenario === 'window moves forward during preparation') {
+        env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = new Date(deadline).toISOString();
+      }
+      return normalize(messages);
+    };
+    env.setFetch(() => {
+      assert.equal(locked, true);
+      return { code: 429, body: '{}', headers: { 'Retry-After': '90' } };
+    });
+    const send = () => env.doPost(request(event, undefined, now));
+    const retry = scenario === 'window expires before retry';
+    if (retry) {
+      const first = send();
+      assert.equal(first.outcome, 'RETRY');
+      now += first.delayMs;
+    }
+
+    assert.deepEqual(send(), staffDenied);
+    assert.equal(lockAttempts, 1);
+    assert.equal(locked, false);
+    assert.equal(env.fetchCalls.length, retry ? 1 : 0);
+  });
+}

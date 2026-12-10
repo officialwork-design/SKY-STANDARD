@@ -139,6 +139,9 @@ function handleReservationEvent_(req) {
     return { ok: false, error: 'bad_signature' };
   }
   var p = JSON.parse(req.payload || '{}');
+  if (hasStaffLiveIdentifier_(p)) return { ok: false, error: 'staff_live_route_unavailable' };
+  // 明示停止は旧経路にも適用し、未設定の既存環境では従来の動作を維持する。
+  if (getProp_('GROUP_NOTIFICATION_LIVE') === 'OFF') return { ok: false, error: 'delivery_disabled' };
   var def = EVENT_TYPES[p.eventType];
   if (!def) return { ok: false, error: 'unknown_event_type' };
   if (!p.eventId) return { ok: false, error: 'event_id_required' };
