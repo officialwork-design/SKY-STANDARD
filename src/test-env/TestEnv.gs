@@ -75,6 +75,7 @@ function runGroupNotificationTest() {
 
 /** 署名付きのスタッフ予約通知は、専用テストのビルドにだけルートを持つ。 */
 function groupNotificationTestRoute_(event, adminBase) {
+  if (event.safeSnapshot.test !== true) return null;
   var groupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
   if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'OFF' ||
       !GROUP_LINE_ID_PATTERN.test(groupId) ||

@@ -17,7 +17,7 @@ const secret = 'mock-secret';
 function setup(types = ['REQUEST_RECEIVED'], options = {}) {
   const route = { groupId: group, enabled: true, events: types, scopes: [{ regionId: 'tokyo', operatorId: 'operator-a' }] };
   const env = createGasEnv({
-    extraFiles: options.productionBuild ? [] : [path.join(__dirname, '../src/test-env/TestEnv.gs')],
+    extraFiles: options.testBuild ? [path.join(__dirname, '../src/test-env/TestEnv.gs')] : [],
     scriptId: options.scriptId || 'mock-test-project',
     props: {
       LINE_CHANNEL_ACCESS_TOKEN: 'mock-token', RESERVATION_WEBHOOK_SECRET: secret,
@@ -136,11 +136,38 @@ function staffBooking({ env, payload }) {
     GROUP_NOTIFICATION_ADMIN_BASE_URL: testAdminBase
   });
   return { ...payload, recipientKey: testRecipientKey,
+    safeSnapshot: { ...payload.safeSnapshot, test: true },
     routeVersion: env.ctx.groupNotificationRouteVersion_(testGroup, testAdminBase) };
 }
 
+test('test build rejects signed staff notifications without a boolean true marker', () => {
+  const fixture = setup(undefined, { testBuild: true });
+  const { env, request } = fixture;
+  const receipt = staffBooking(fixture);
+  env.setFetch(() => ({ code: 200, body: { basicId: '@test' } }));
+  for (const marker of [false, undefined, 'true']) {
+    const event = { ...receipt, safeSnapshot: { ...receipt.safeSnapshot, test: marker } };
+    assert.deepEqual(env.doPost(request(event)), { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' });
+  }
+  assert.equal(env.linePosts('/v2/bot/').length, 0);
+});
+
+test('LIVE rejects a signed test event with a valid production route', () => {
+  const { env, payload, request } = setup();
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  const event = { ...payload, safeSnapshot: { ...payload.safeSnapshot, test: true } };
+  assert.deepEqual(env.doPost(request(event)), { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' });
+  assert.equal(env.linePosts('/v2/bot/').length, 0);
+
+  for (const marker of [false, undefined]) {
+    const liveEvent = { ...payload, safeSnapshot: { ...payload.safeSnapshot, test: marker } };
+    assert.equal(env.doPost(request(liveEvent)).outcome, 'ACCEPTED');
+  }
+  assert.deepEqual(env.linePosts('/message/push').map((push) => push.json.to), [group, group]);
+});
+
 test('signed staff receipt and approval share one SS number and are retried only on the test group', () => {
-  const fixture = setup();
+  const fixture = setup(undefined, { testBuild: true });
   const { env, request } = fixture;
   const receipt = staffBooking(fixture);
   const approval = { ...receipt, type: 'REQUEST_APPROVED', eventKey: id + ':REQUEST_APPROVED',
@@ -189,15 +216,15 @@ test('signed staff receipt and approval share one SS number and are retried only
 });
 
 test('signed staff route refuses the production build, routes, channel and conflicting modes', () => {
-  const fixture = setup();
+  const fixture = setup(undefined, { testBuild: true });
   const { env, payload, request } = fixture;
   const receipt = staffBooking(fixture);
-  const productionBuild = setup(undefined, { productionBuild: true });
+  const productionBuild = setup();
   staffBooking(productionBuild);
   assert.equal(productionBuild.env.doPost(request(receipt)).error, 'GROUP_DELIVERY_DISABLED');
   assert.equal(env.doPost({ ...request(receipt), sig: 'bad' }).error, 'GROUP_REQUEST_UNAUTHORIZED');
   for (const invalid of [
-    payload,
+    { ...payload, safeSnapshot: receipt.safeSnapshot },
     { ...receipt, recipientKey: payload.recipientKey },
     { ...receipt, routeVersion: env.ctx.groupNotificationRouteVersion_(group, testAdminBase) },
     { ...receipt, safeSnapshot: { ...receipt.safeSnapshot, number: 'SS-invalid' } },
@@ -210,7 +237,8 @@ test('signed staff route refuses the production build, routes, channel and confl
   env.props.GROUP_NOTIFICATION_LIVE = 'ON';
   assert.equal(env.doPost(request(receipt)).error, 'GROUP_CONFIGURATION_INVALID');
   env.props.GROUP_NOTIFICATION_TEST = 'OFF';
-  assert.equal(env.doPost(request(receipt)).error, 'GROUP_ROUTE_UNAVAILABLE');
+  env.props.GROUP_NOTIFICATION_ADMIN_BASE_URL = adminBase;
+  assert.equal(env.doPost(request(payload)).error, 'GROUP_CONFIGURATION_INVALID');
   assert.equal(env.linePosts('/message/push').length, 0);
   assert.equal(productionBuild.env.linePosts('/message/push').length, 0);
 });
@@ -278,7 +306,7 @@ test('BACK refund errors distinguish failed and unconfirmed refunds from payment
 });
 
 test('successful test sends once per run ID and only to the isolated group', () => {
-  const { env } = setup();
+  const { env } = setup(undefined, { testBuild: true });
   assert.throws(() => env.ctx.runGroupNotificationTest());
   env.props.GROUP_NOTIFICATION_TEST = 'ON';
   env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
@@ -314,7 +342,7 @@ const combinedCases = [
 
 for (const { type, title, fields, lines } of combinedCases) {
   test(`${type} sends one message through runGroupNotificationTest and the signed adapter`, () => {
-    const { env, payload, request } = setup([type]);
+    const { env } = setup([type], { testBuild: true });
     env.props.GROUP_NOTIFICATION_TEST = 'ON';
     env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
     env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-' + type;
@@ -334,21 +362,21 @@ for (const { type, title, fields, lines } of combinedCases) {
     for (const line of lines) assert.ok(testText.includes(line), line);
 
     const [row] = env.rows('送信ログ');
+    const { env: liveEnv, payload, request } = setup([type]);
     const event = { ...payload, type, eventKey: `${id}:${type}:2030-01-01`,
       safeSnapshot: { ...payload.safeSnapshot, ...fields } };
-    env.props.GROUP_NOTIFICATION_TEST = 'OFF';
-    env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+    liveEnv.props.GROUP_NOTIFICATION_LIVE = 'ON';
     if (type === 'FLIGHT_REMINDER') {
       assert.match(row['イベントID'], /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i);
       event.eventId = row['イベントID'];
-      assert.equal(env.doPost(request({ ...event, eventId: 'not-a-uuid' })).error, 'GROUP_EVENT_INVALID');
-      assert.equal(env.doPost(request({ ...event, retryKey: id })).error, 'GROUP_EVENT_INVALID');
+      assert.equal(liveEnv.doPost(request({ ...event, eventId: 'not-a-uuid' })).error, 'GROUP_EVENT_INVALID');
+      assert.equal(liveEnv.doPost(request({ ...event, retryKey: id })).error, 'GROUP_EVENT_INVALID');
     }
 
-    assert.equal(env.doPost(request(event)).outcome, 'ACCEPTED');
-    const pushes = env.linePosts('/message/push');
-    assert.equal(pushes.length, 2);
-    const liveSend = pushes[1];
+    assert.equal(liveEnv.doPost(request(event)).outcome, 'ACCEPTED');
+    const pushes = liveEnv.linePosts('/message/push');
+    assert.equal(pushes.length, 1);
+    const [liveSend] = pushes;
     assert.equal(liveSend.json.to, group);
     assert.equal(liveSend.json.messages.length, 1);
     assert.equal(liveSend.params.headers['X-Line-Retry-Key'], key);
@@ -358,15 +386,15 @@ for (const { type, title, fields, lines } of combinedCases) {
 
     if (type === 'FLIGHT_REMINDER' || type === 'REQUEST_APPROVED') return;
     const amountFields = type === 'RESERVATION_CHANGE_REQUESTED' ? { paymentAmount: '0' } : { refund: null, refundType: fields.refundType };
-    assert.equal(env.doPost(request({ ...event, retryKey: crypto.randomUUID(),
+    assert.equal(liveEnv.doPost(request({ ...event, retryKey: crypto.randomUUID(),
       safeSnapshot: { ...payload.safeSnapshot, ...amountFields } })).outcome, 'ACCEPTED');
-    const withoutAmount = env.linePosts('/message/push').at(-1).json.messages[0].text;
+    const withoutAmount = liveEnv.linePosts('/message/push').at(-1).json.messages[0].text;
     assert.doesNotMatch(withoutAmount, /追加決済依頼：|返金額：/);
   });
 }
 
 test('test ledger obeys Retry-After and retries with the same body and key without contacting production groups', () => {
-  const { env } = setup();
+  const { env } = setup(undefined, { testBuild: true });
   env.props.GROUP_NOTIFICATION_TEST = 'ON';
   env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
   env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-retry';
@@ -391,7 +419,7 @@ test('test ledger obeys Retry-After and retries with the same body and key witho
 });
 
 test('test retry stops when the channel token changes', () => {
-  const { env } = setup();
+  const { env } = setup(undefined, { testBuild: true });
   env.props.GROUP_NOTIFICATION_TEST = 'ON';
   env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
   env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-rotated';
@@ -410,7 +438,7 @@ test('test retry stops when the channel token changes', () => {
 });
 
 test('test history stops after six attempts and uses one LINE retry key', () => {
-  const { env } = setup();
+  const { env } = setup(undefined, { testBuild: true });
   env.props.GROUP_NOTIFICATION_TEST = 'ON';
   env.props.GROUP_NOTIFICATION_TEST_GROUP_ID = testGroup;
   env.props.GROUP_NOTIFICATION_TEST_RUN_ID = 'test-run-cap';

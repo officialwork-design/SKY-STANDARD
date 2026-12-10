@@ -172,8 +172,9 @@ function renderGroupNotification_(p, adminBase, test) {
 function handleGroupNotification_(req) {
   var live = getProp_('GROUP_NOTIFICATION_LIVE') === 'ON';
   var test = getProp_('GROUP_NOTIFICATION_TEST') === 'ON';
-  if (live && test) return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
-  if (!live && !(test && typeof groupNotificationTestRoute_ === 'function')) {
+  var testBuild = typeof groupNotificationTestRoute_ === 'function';
+  if (live && (test || testBuild)) return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
+  if (!live && !(test && testBuild)) {
     return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
   }
   var secret = getProp_(PROP_KEYS.RESERVATION_WEBHOOK_SECRET);
@@ -185,6 +186,7 @@ function handleGroupNotification_(req) {
   var p;
   try { p = JSON.parse(req.payload); } catch (e) { return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' }; }
   if (!validGroupNotification_(p)) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
+  if (live && p.safeSnapshot.test === true) return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
 
   var routes = groupNotificationRoutes_();
   var adminBase = groupNotificationAdminBase_();
