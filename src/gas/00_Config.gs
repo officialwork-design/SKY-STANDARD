@@ -17,7 +17,7 @@ var APP = {
    * 「デプロイ済み Web アプリ」の版を比較して、反映漏れ（clasp push 後に新バージョンを
    * デプロイしていない等）を検出する。コードを変更したら更新する。
    */
-  BUILD: '2026-12-10.4',
+  BUILD: '2026-12-10.5',
   TIMEZONE: 'Asia/Tokyo',
   LINE_API_BASE: 'https://api.line.me',
   LINE_DATA_API_BASE: 'https://api-data.line.me',
@@ -128,7 +128,7 @@ var LEGACY_SETTING_MAP = {
 
 /** 秘密情報：スクリプトプロパティ（またはリレーの Secret Manager）のみ。シートの値は絶対に使わない */
 var SECRET_KEYS = ['LINE_CHANNEL_ACCESS_TOKEN', 'LINE_CHANNEL_SECRET', 'RELAY_SHARED_SECRET', 'RESERVATION_WEBHOOK_SECRET',
-  'STAFF_LIVE_RESERVATION_WEBHOOK_SECRET', 'RESERVATION_API_KEY'];
+  'RESERVATION_API_KEY'];
 
 /** ID管理シートのキャッシュ（実行間で共有。値変更時は invalidateIdCache_ で無効化） */
 var ID_CACHE_KEY = 'idcfg:v1';
@@ -141,7 +141,6 @@ var PROP_KEYS = {
   LOGIN_CHANNEL_ID: 'LINE_LOGIN_CHANNEL_ID',
   RELAY_SHARED_SECRET: 'RELAY_SHARED_SECRET',
   RESERVATION_WEBHOOK_SECRET: 'RESERVATION_WEBHOOK_SECRET',
-  STAFF_LIVE_RESERVATION_WEBHOOK_SECRET: 'STAFF_LIVE_RESERVATION_WEBHOOK_SECRET',
   RESERVATION_API_BASE_URL: 'RESERVATION_API_BASE_URL',
   RESERVATION_API_KEY: 'RESERVATION_API_KEY',
   SPREADSHEET_ID: 'SPREADSHEET_ID',

@@ -26,7 +26,10 @@ var GROUP_CUID_PATTERN = /^c[a-z0-9]{24}$/;
 var GROUP_RENDER_VERSION = 'group-notification-v2';
 var GROUP_STAFF_LIVE_POLICY = 7;
 var GROUP_STAFF_LIVE_RECIPIENT = 'staff-live-line';
-var GROUP_STAFF_LIVE_ROUTE_VERSION = 'group-notification-staff-live-v1';
+// SS オペレーターの通常運営ルートに固定する。
+var GROUP_STAFF_LIVE_OPERATIONS_KEY = 'cmx30fzvt0001s601z0d14aew';
+var GROUP_STAFF_LIVE_RETRY_NAMESPACE = 'group-notification-staff-live-v1';
+var GROUP_STAFF_LIVE_MAX_WINDOW_MS = 3 * 60 * 60 * 1000;
 var GROUP_STAFF_LIVE_MAX_AGE_MS = 23 * 60 * 60 * 1000;
 
 function groupRecord_(value) {
@@ -75,8 +78,8 @@ function groupNotificationRoutes_(testGroupId, test) {
   var keys = Object.keys(routes);
   // テスト GAS も本番ルートで宛先を照合する。
   if (test && !keys.length) return null;
-  // 本番 GAS にも専用テスト宛先を登録し、LIVE では未設定のまま配信しない。
-  if ((testGroupId || getProp_('GROUP_NOTIFICATION_LIVE') === 'ON') && !GROUP_LINE_ID_PATTERN.test(testGroupId)) return null;
+  // 隔離試験用のグループが設定されていれば、運営ルートから除外する。
+  if ((test || testGroupId) && !GROUP_LINE_ID_PATTERN.test(testGroupId)) return null;
   var testGroup = testGroupId.toLowerCase();
   var seen = Object.create(null);
   var valid = keys.every(function (key) {
@@ -104,10 +107,8 @@ function groupNotificationAdminBase_() {
   return /^https:\/\/[a-z0-9.-]+\/admin\/(?:reservations|payjp-test\/reservation)$/.test(url) ? url : '';
 }
 
-function groupNotificationRouteVersion_(groupId, adminBase, staffBot) {
-  var parts = staffBot ? [GROUP_STAFF_LIVE_ROUTE_VERSION, groupId, adminBase, staffBot] :
-    [GROUP_RENDER_VERSION, groupId, adminBase];
-  return deterministicUuid_(JSON.stringify(parts));
+function groupNotificationRouteVersion_(groupId, adminBase) {
+  return deterministicUuid_(JSON.stringify([GROUP_RENDER_VERSION, groupId, adminBase]));
 }
 
 function groupDisplayText_(value) {
@@ -149,7 +150,7 @@ function renderGroupNotification_(p, adminBase, test, staffLive) {
   } else if (p.type === 'PAYMENT_REVIEW_REQUIRED' && (s.errorCode === 'REFUND_RESULT_UNKNOWN' || s.errorCode === 'CHANGE_REFUND_UNKNOWN')) {
     labels = ['返金状態不明', '返金結果の照合が必要'];
   }
-  var prefix = staffLive ? '【テスト｜スタッフ限定 LIVE】' : test ? '【テスト】' : '';
+  var prefix = staffLive ? '【テスト予約】' : test ? '【テスト】' : '';
   var lines = [prefix + '【' + labels[0] + '】', '', '予約番号：' + s.number];
   if (staffLive) lines.push('予約ID：' + p.reservationId);
   lines = lines.concat(groupReservationFields_(s));
@@ -183,106 +184,107 @@ function hasStaffLiveIdentifier_(p) {
     p.routingPolicyVersion === GROUP_STAFF_LIVE_POLICY || p.recipientKey === GROUP_STAFF_LIVE_RECIPIENT);
 }
 
+/** スタッフ通知を送れる UTC の期限。未設定・不正・3時間超は閉じる。 */
+function staffLiveNotificationDeadline_() {
+  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON' || getProp_('GROUP_NOTIFICATION_TEST') === 'ON') return 0;
+  var value = getProp_('GROUP_NOTIFICATION_STAFF_LIVE_UNTIL');
+  if (!groupIsoDate_(value) || !value.endsWith('Z')) return 0;
+  var deadline = Date.parse(value);
+  if (new Date(deadline).toISOString().slice(0, 19) !== value.slice(0, 19)) return 0;
+  var remaining = deadline - Date.now();
+  return remaining > 0 && remaining <= GROUP_STAFF_LIVE_MAX_WINDOW_MS ? deadline : 0;
+}
+
 /** BACK のワーカーは JSON の outcome を読み取り、同じ配信・試行行に反映する。 */
 function handleGroupNotification_(req) {
   var live = getProp_('GROUP_NOTIFICATION_LIVE') === 'ON';
   var test = getProp_('GROUP_NOTIFICATION_TEST') === 'ON';
   var testBuild = typeof groupNotificationTestRoute_ === 'function';
   if (live && (test || testBuild)) return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
-  if (!live && !(test && testBuild)) {
-    return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
-  }
+  var enabled = live || (test && testBuild);
+  var disabled = { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
   if (!Number.isSafeInteger(req.ts) || !isFreshTimestamp_(req.ts) ||
       typeof req.payload !== 'string' || req.payload.length > 16000) {
-    return { outcome: 'FAILED', error: 'GROUP_REQUEST_UNAUTHORIZED' };
+    return enabled ? { outcome: 'FAILED', error: 'GROUP_REQUEST_UNAUTHORIZED' } : disabled;
   }
   var p;
-  try { p = JSON.parse(req.payload); } catch (e) { return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' }; }
-  if (!validGroupNotification_(p)) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
-  var s = p.safeSnapshot;
-  if ((s.test !== undefined && typeof s.test !== 'boolean') ||
-      (s.staffLive !== undefined && typeof s.staffLive !== 'boolean')) {
-    return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
-  }
-  if (p.test !== undefined || p.staffLive !== undefined ||
-      (p.routingPolicyVersion !== undefined &&
-        (!Number.isSafeInteger(p.routingPolicyVersion) || p.routingPolicyVersion < 0))) {
-    return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
-  }
-  var staffLive = hasStaffLiveIdentifier_(p);
-  if (staffLive) {
-    if (live || !test || !testBuild || s.staffLive !== true || s.test !== true ||
-        p.routingPolicyVersion !== GROUP_STAFF_LIVE_POLICY || p.recipientKey !== GROUP_STAFF_LIVE_RECIPIENT ||
-        (p.type !== 'REQUEST_RECEIVED' && p.type !== 'REQUEST_APPROVED')) {
-      return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
-    }
-  } else if ((live && s.test === true) ||
-      (p.routingPolicyVersion !== undefined && p.routingPolicyVersion !== (live ? 2 : 5))) {
-    return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
+  try { p = JSON.parse(req.payload); } catch (e) {
+    return enabled ? { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' } : disabled;
   }
 
-  var reservationSecret = getProp_(PROP_KEYS.RESERVATION_WEBHOOK_SECRET);
-  var staffSecret = getProp_(PROP_KEYS.STAFF_LIVE_RESERVATION_WEBHOOK_SECRET);
-  if (safeEqual_(reservationSecret, staffSecret)) return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
-  var secret = staffLive ? staffSecret : reservationSecret;
+  var staffLive = hasStaffLiveIdentifier_(p);
+  var s = p && p.safeSnapshot;
+  if (!staffLive) {
+    if (!enabled) return disabled;
+    if (!validGroupNotification_(p) || p.test !== undefined ||
+        (p.routingPolicyVersion !== undefined &&
+          (!Number.isSafeInteger(p.routingPolicyVersion) || p.routingPolicyVersion < 0))) {
+      return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
+    }
+    if ((s.test !== undefined && typeof s.test !== 'boolean') || (live && s.test === true) ||
+        (p.routingPolicyVersion !== undefined && p.routingPolicyVersion !== (live ? 2 : 5))) {
+      return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
+    }
+  }
+  var secret = getProp_(PROP_KEYS.RESERVATION_WEBHOOK_SECRET);
   if (!secret || !safeEqual_(hmacHex_('group_notification.v1.' + req.ts + '.' + req.payload, secret), req.sig)) {
     return { outcome: 'FAILED', error: 'GROUP_REQUEST_UNAUTHORIZED' };
   }
 
-  var staffDeadline = 0;
+  var staffNotPermitted = { outcome: 'FAILED', error: 'STAFF_LIVE_NOT_PERMITTED' };
+  var staffDeadline;
   if (staffLive) {
-    if (getProp_('GROUP_NOTIFICATION_STAFF_LIVE') !== 'ON') {
-      return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
-    }
+    if (!live || testBuild || p.test !== undefined || p.staffLive !== undefined ||
+        !s || s.staffLive !== true || s.test !== true ||
+        p.routingPolicyVersion !== GROUP_STAFF_LIVE_POLICY || p.recipientKey !== GROUP_STAFF_LIVE_RECIPIENT ||
+        (p.type !== 'REQUEST_RECEIVED' && p.type !== 'REQUEST_APPROVED')) return staffNotPermitted;
+    if (!validGroupNotification_(p)) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
+    if (!RESERVATION_ID_V2_PATTERN.test(s.number)) return staffNotPermitted;
     var occurredAt = Date.parse(p.occurredAt);
     var now = Date.now();
     if (occurredAt - now > APP.MAX_CLOCK_SKEW_MS) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
-    // Expire signed events before LINE's retry-key retention window can expire.
-    staffDeadline = occurredAt + GROUP_STAFF_LIVE_MAX_AGE_MS;
-    if (now >= staffDeadline) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
+    // LINE の retry key 保持期間より前に失効させる。処理開始時に取得した期限も超えない。
+    staffDeadline = Math.min(staffLiveNotificationDeadline_(), occurredAt + GROUP_STAFF_LIVE_MAX_AGE_MS);
+    if (Date.now() >= staffDeadline) return staffNotPermitted;
   }
 
   var testGroupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
   var routes = groupNotificationRoutes_(testGroupId, test);
   var adminBase = groupNotificationAdminBase_();
   var token = getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN);
-  var staffBot = staffLive ? getProp_('GROUP_NOTIFICATION_STAFF_LIVE_BOT_BASIC_ID') : '';
-  if (!routes || !adminBase || !token || (staffLive && !/^@[a-zA-Z0-9_-]+$/.test(staffBot))) {
-    return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
-  }
-  var route = test ? groupNotificationTestRoute_(p, adminBase, testGroupId, staffLive) :
-    Object.prototype.hasOwnProperty.call(routes, p.recipientKey) ? routes[p.recipientKey] : null;
+  if (!routes || !adminBase || !token) return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
+  var routeKey = staffLive ? GROUP_STAFF_LIVE_OPERATIONS_KEY : p.recipientKey;
+  var route = test ? groupNotificationTestRoute_(p, adminBase, testGroupId) :
+    Object.prototype.hasOwnProperty.call(routes, routeKey) ? routes[routeKey] : null;
   if (!route || !route.enabled || route.events.indexOf(p.type) === -1 ||
-      p.routeVersion !== groupNotificationRouteVersion_(route.groupId, adminBase, staffBot) ||
+      (staffLive && !adminBase.endsWith('/admin/reservations')) ||
+      p.routeVersion !== groupNotificationRouteVersion_(route.groupId, adminBase) ||
       !route.scopes.some(function (scope) {
-        return Object.keys(scope).every(function (field) { return scope[field] === p.safeSnapshot[field]; });
+        return Object.keys(scope).every(function (field) { return scope[field] === s[field]; });
       })) return { outcome: 'FAILED', error: 'GROUP_ROUTE_UNAVAILABLE' };
 
+  var canSend = function () {
+    var currentDeadline = staffLiveNotificationDeadline_();
+    return Date.now() < Math.min(staffDeadline, currentDeadline);
+  };
+
   try {
-    if (test && !groupNotificationTestChannelReady_(token, false, staffBot)) {
+    if (test && !groupNotificationTestChannelReady_(token, false)) {
       return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
     }
     var retryKey = staffLive
-      ? deterministicUuid_(JSON.stringify([GROUP_STAFF_LIVE_ROUTE_VERSION, p.eventId, p.reservationId, p.type]))
+      ? deterministicUuid_(JSON.stringify([GROUP_STAFF_LIVE_RETRY_NAMESPACE, p.eventId, p.reservationId, p.type]))
       : p.retryKey;
     var message = renderGroupNotification_(p, adminBase, test, staffLive);
-    var send = function (deadline) {
-      var sent = pushMessage_(route.groupId, message, retryKey, true, token, deadline);
-      if (sent === null) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
+    var send = function () {
+      var sent = pushMessage_(route.groupId, message, retryKey, true, token, staffLive ? canSend : undefined);
+      if (sent === null) return staffNotPermitted;
       return { outcome: 'ACCEPTED', httpStatus: sent.status, requestId: sent.requestId, acceptedId: sent.acceptedId };
     };
-    if (!staffLive) return send();
-
-    return withLock_(function () {
-      var enabled = getProp_('GROUP_NOTIFICATION_STAFF_LIVE') === 'ON' &&
-        getProp_('GROUP_NOTIFICATION_TEST') === 'ON' && getProp_('GROUP_NOTIFICATION_LIVE') === 'OFF';
-      if (Date.now() >= staffDeadline) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
-      if (!enabled) return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
-      return send(staffDeadline);
-    });
+    return staffLive ? withLock_(send) : send();
   } catch (e) {
     if (!(e instanceof LineApiError)) {
-      if (staffLive && Date.now() >= staffDeadline) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
+      if (staffLive && Date.now() >= staffDeadline) return staffNotPermitted;
       return { outcome: 'RETRY', error: 'GROUP_TRANSPORT_ERROR' };
     }
     var meta = { requestId: e.requestId || null };
