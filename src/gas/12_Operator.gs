@@ -197,17 +197,18 @@ function syncOperatorState_(userId, decision, st) {
 }
 
 /**
- * 自動返信を止める顧客か（true=自動返信しない）。シートを正本として判定し、プロパティを合わせる。
- * シートを読めない場合はプロパティで判断する（プロパティあり＝停止）。
+ * 停止中の受付IDをシートから取得し、プロパティを合わせる。自動応答なら null を返す。
+ * 履歴を保存しない経路では、シートを読めない場合にプロパティの停止情報を使う。
  */
-function isOperatorMode_(userId) {
+function operatorModeForEvent_(userId, archive) {
   var st = getOperatorState_(userId);
   var rows;
   try {
     rows = inquiryRowsOfUser_(userId);
   } catch (e) {
+    if (archive) throw e;
     logError_('operator.status_check_failed', e, { id: st && st.id });
-    return !!st;
+    return st;
   }
   var decision = decideAutoReply_(rows);
   if (!decision.row && st) {
@@ -217,27 +218,38 @@ function isOperatorMode_(userId) {
     if (!decision.row && st.id && !rows.some(function (r) { return String(r['受付ID']) === String(st.id); })) {
       // 受付返信後に行の保存に失敗した等で、停止の根拠となる行がない。自動では再開しない（管理メニューで解除）
       logWarn_('operator.inquiry_row_missing', { id: st.id, userId: userId });
-      return true;
+      return st;
     }
   }
   try { syncOperatorState_(userId, decision, st); } catch (e) { logError_('operator.state_save_failed', e, { id: st && st.id }); }
-  return !decision.enabled;
+  return decision.enabled ? null : { id: String(decision.row['受付ID']), rows: rows };
+}
+
+/** Bot 切替と同じロックで振り分けと履歴保存を確定する。 */
+function operatorModeForWebhook_(ev, userId) {
+  var archive = ev.type === 'message' && isVerifiedEvent_() && getProp_(PROP_KEYS.CHAT_API_SECRET);
+  var route = function () {
+    var mode = operatorModeForEvent_(userId, archive);
+    if (!mode) return null;
+    if (archive && mode.rows) recordStaffInboundLocked_(ev, userId, mode.id, mode.rows);
+    if (ev.type === 'message' || ev.type === 'postback') {
+      var st = getOperatorState_(userId);
+      if (st && st.id === mode.id) {
+        st.n = (Number(st.n) || 0) + 1;
+        st.last = Date.now();
+        try { setOperatorState_(userId, st); } catch (e) { logError_('operator.state_save_failed', e, { id: st.id }); }
+      }
+    }
+    return mode;
+  };
+  return archive ? withStaffLock_(route) : route();
 }
 
 /**
  * 自動返信停止中のイベント。返信は一切しない。
- * 記録は件数・最終受信時刻・ログのみ（本文は担当者が LINE のチャット画面で確認する）。
+ * 停止の判定に使った受付IDをログに残す。
  */
-function handleOperatorModeEvent_(ev, userId) {
-  var st = getOperatorState_(userId) || {};
-  if (st.id && ev.type === 'message' && isVerifiedEvent_() && getProp_(PROP_KEYS.CHAT_API_SECRET)) {
-    recordStaffInbound_(ev, userId, st.id);
-  }
-  if (ev.type === 'message' || ev.type === 'postback') {
-    st.n = (Number(st.n) || 0) + 1;
-    st.last = Date.now();
-    try { setOperatorState_(userId, st); } catch (e) { logError_('operator.state_save_failed', e, { id: st.id }); }
-  }
+function handleOperatorModeEvent_(ev, userId, st) {
   if (ev.type === 'follow') {
     // ブロック解除・再追加。返信しないため、未検証イベントはプロフィール API で友だちであることを確認してから反映
     if (isVerifiedEvent_() || checkFriendship_(userId) === 'friend') {
@@ -261,27 +273,50 @@ function handleOperatorModeEvent_(ev, userId) {
 
 /**
  * すべての有人対応（チャーター見積・その他のお問い合わせ・オペレーターに相談・担当者に送る）の共通処理。
- *   1. 同じ Webhook イベントで受付済みなら、同じ受付IDを案内して終了（受付IDを重複発行しない）
- *   2. 受付IDを発行
- *   3. 受付完了を1回だけ返信（未検証イベントは返信が LINE に受理された場合のみ次へ進む）
- *   4.「問い合わせ管理」に保存（対応状況=未対応、自動返信有効=FALSE、LINEイベントID）
- *   5. 入力待ちを終了し、自動返信の停止を記録（スクリプトプロパティ）
- *   6. 運営に通知（既存の通知先。新しい通知の仕組みは追加しない）
- * 以降は担当者が LINE Official Account Manager のチャットで返信し、完了時に自動返信有効を TRUE に戻す。
- * @param {{category:string, content:string, important?:boolean, note?:string, ack:string}} o
+ * 受付を発生させたイベントと、参照した本文の識別子をそれぞれ照合する。
+ * 未検証イベントは LINE が応答トークンを受理した場合に保存する。
  * @return {string|null} 受付ID
  */
 function handoffToOperator_(ev, userId, o) {
   if (!userId) return replyMessage_(ev.replyToken, buildInquiryCategoryMessage_());
   var eventId = String(ev.webhookEventId || '');
-  var reserved = reserveInquiryIdForEvent_(eventId);
-  var id = reserved.id;
-  if (reserved.dup) {
-    // 同じイベントは受付済み：同じ受付IDを案内するだけ（保存・停止・通知はしない）
-    logInfo_('operator.duplicate_event', { id: id });
-    replyMessage_(ev.replyToken, inquiryReceivedText_(id, o.ack));
+  var source = o.source || {
+    eventId: eventId, messageId: staffLineMessageId_(ev.message),
+    receivedAt: ev.type === 'message' ? staffIso_(ev.timestamp) : null, verified: isVerifiedEvent_()
+  };
+  var cache = CacheService.getScriptCache();
+  var keys = [eventId, source.eventId].filter(Boolean).map(function (value) {
+    return 'inqevt:' + userId + ':' + value;
+  });
+  if (source.messageId) keys.push('inqmsg:' + userId + ':' + source.messageId);
+  var reservation = withLock_(function () {
+    var existing = findInquiryForMessage_(userId, eventId, source);
+    if (existing) return {
+      id: String(existing['受付ID']), duplicate: true, sameEvent: String(existing['LINEイベントID']) === eventId
+    };
+    for (var i = 0; i < keys.length; i++) {
+      var pending = cache.get(keys[i]);
+      if (pending) return { id: pending, duplicate: true };
+    }
+    var id = reserveInquiryIdLocked_();
+    keys.forEach(function (key) { cache.put(key, id, 600); });
+    return { id: id };
+  });
+  var id = reservation.id;
+  if (reservation.duplicate) {
+    if (reservation.sameEvent) replyMessage_(ev.replyToken, inquiryReceivedText_(id, o.ack));
     return id;
   }
+  try {
+    return saveOperatorHandoff_(ev, userId, o, id, eventId, source);
+  } finally {
+    withLock_(function () {
+      keys.forEach(function (key) { if (cache.get(key) === id) cache.remove(key); });
+    });
+  }
+}
+
+function saveOperatorHandoff_(ev, userId, o, id, eventId, source) {
   traceStage_('問い合わせの受付（' + String(o.category || '').substring(0, 20) + '）', OPLOG.RESULT.STARTED, '');
   var text = inquiryReceivedText_(id, o.ack);
   var replyError = null;
@@ -299,20 +334,21 @@ function handoffToOperator_(ev, userId, o) {
 
   var profile = getProfile_(userId) || {};
   var name = profile.displayName ? String(profile.displayName).substring(0, 50) : '';
-  var saved = true, already = false;
+  var saved = true, existing;
   try {
     withLock_(function () {
-      if (eventId && findInquiryByEventId_(eventId)) { already = true; return; } // 同時実行で先に保存された
+      existing = findInquiryForMessage_(userId, eventId, source);
+      if (existing) return;
       var row = {
         '受付ID': id, 'LINEユーザーID': userId, '受付日時': nowString_(), '種別': o.category,
         '内容': String(o.content || '').substring(0, 5000), '対応状況': '未対応', '担当者': '', '回答日時': '',
         '備考': [OPERATOR.NOTE_ACTIVE, o.important ? '重要' : '', o.note || '', name ? 'LINE表示名：' + name : '',
           isVerifiedEvent_() ? '' : 'GAS単体受信（応答トークン確認済み・署名未検証）'].filter(String).join(' / '),
         'LINEイベントID': eventId,
-        'LINEメッセージID': o.source ? (o.source.messageId || '') : staffLineMessageId_(ev.message),
-        '本文LINEイベントID': o.source ? (o.source.eventId || '') : eventId,
-        '本文LINE受信日時': o.source ? (o.source.receivedAt || '') : (ev.type === 'message' && staffIso_(ev.timestamp) || ''),
-        '本文署名検証済み': o.source ? (o.source.verified === true) : isVerifiedEvent_()
+        'LINEメッセージID': source.messageId || '',
+        '本文LINEイベントID': source.eventId || '',
+        '本文LINE受信日時': source.receivedAt || '',
+        '本文署名検証済み': source.verified === true
       };
       row[OPERATOR.COL] = false;
       appendRow_(SHEETS.INQUIRIES, row);
@@ -323,7 +359,7 @@ function handoffToOperator_(ev, userId, o) {
     logError_('operator.save_failed', e, { id: id }, { cause: CAUSE.INQUIRY_FAILED, result: '保存失敗（受付は返信済み）' });
     traceStage_('問い合わせ管理への保存', OPLOG.RESULT.ERROR, CAUSE.INQUIRY_FAILED);
   }
-  if (already) return id;
+  if (existing) return String(existing['受付ID']);
   // 保存に失敗しても停止は記録する（利用者には受付完了を返信済みのため）。
   // シートに行がない間は自動では再開しない。管理メニューから解除できる。
   setOperatorState_(userId, { id: id, since: Date.now(), n: 0, by: 'handoff' });
@@ -346,11 +382,12 @@ function handoffToOperator_(ev, userId, o) {
   return id;
 }
 
-/** 同じ Webhook イベントで受け付けた問い合わせの受付ID（なければ null） */
-function findInquiryByEventId_(eventId) {
-  if (!eventId) return null;
-  var row = findRow_(SHEETS.INQUIRIES, 'LINEイベントID', eventId);
-  return row ? String(row['受付ID']) : null;
+/** 呼び出し元がロックを保持する。旧行では LINEイベントID も本文 ID の照合に使う。 */
+function findInquiryForMessage_(userId, eventId, source) {
+  return inquiryRowsOfUser_(userId).find(function (row) {
+    return (eventId && String(row['LINEイベントID']) === eventId) ||
+      sameStaffInbound_(staffIntakeIdentity_(row), { lineMessageId: source.messageId, webhookEventId: source.eventId });
+  });
 }
 
 /* ---------- 管理（adminRun から呼ぶ。ADMIN_USERS 確認済み） ---------- */

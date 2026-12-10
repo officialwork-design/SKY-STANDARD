@@ -323,8 +323,9 @@ function dispatchEvent_(ev) {
   var userId = ev.source && ev.source.userId;
   // オペレーター対応モード中（1対1トーク）は一切自動返信しない。ブロック（unfollow）の記録のみ通常どおり行う。
   // 「自動返信有効」が TRUE になっていればここで解除され、通常の自動応答に戻る（12_Operator.gs）
-  if (userId && ev.source.type === 'user' && ev.type !== 'unfollow' && isOperatorMode_(userId)) {
-    return handleOperatorModeEvent_(ev, userId);
+  if (userId && ev.source.type === 'user' && ev.type !== 'unfollow') {
+    var mode = operatorModeForWebhook_(ev, userId);
+    if (mode) return handleOperatorModeEvent_(ev, userId, mode);
   }
   traceStage_('処理の振り分け：' + (__trace ? __trace.op : ev.type), OPLOG.RESULT.STARTED, '');
   switch (ev.type) {

@@ -54,7 +54,10 @@ function ev(type, fields = {}, valid = true) {
   delete fields.userId;
   return Object.assign(base, fields);
 }
-const text = (t, o = {}, valid = true) => ev('message', Object.assign({ message: { type: 'text', id: '1', text: t } }, o), valid);
+let messageSequence = 0;
+const text = (t, o = {}, valid = true) => ev('message', Object.assign({
+  message: { type: 'text', id: String(++messageSequence), text: t }
+}, o), valid);
 const postback = (d, o = {}, valid = true) => ev('postback', Object.assign({ postback: { data: d } }, o), valid);
 const post = (e, events) => e.doPost({ destination: BOT, events: [].concat(events) });
 const relay = (e, events) => e.doPost(relayEnvelope({ destination: BOT, events: [].concat(events) }, RELAY));

@@ -81,11 +81,9 @@ function staffInquiry_(row, events) {
     id: 'receipt:' + item.inquiryId, type: 'intake', inquiryId: item.inquiryId, lineUserId: item.lineUserId,
     actor: null, at: item.receivedAt || '1970-01-01T00:00:00.000Z', text: String(row['内容'] || ''),
     receivedAt: staffIso_(row['本文LINE受信日時']),
-    webhookEventId: String(row['LINEイベントID'] || '') || null,
-    contentWebhookEventId: String(row['本文LINEイベントID'] || '') || null,
-    lineMessageId: String(row['LINEメッセージID'] || '') || null,
     verified: row['本文署名検証済み'] === true ? true : row['本文署名検証済み'] === false ? false : null
   };
+  Object.assign(received, staffIntakeIdentity_(row));
   var inbound = [received].concat(events.filter(function (event) { return event.type === 'inbound'; }));
   inbound.sort(function (a, b) { return (a.receivedAt || a.at).localeCompare(b.receivedAt || b.at); });
   item.replyToMessageId = inbound[inbound.length - 1].id;
@@ -101,6 +99,42 @@ function staffAnswered_(events, inboundId) {
   return events.some(function (event) {
     return event.replyToMessageId === inboundId && event.status === 'sent';
   });
+}
+
+function staffIntakeIdentity_(row) {
+  return {
+    webhookEventId: String(row['LINEイベントID'] || '') || null,
+    contentWebhookEventId: String(row['本文LINEイベントID'] || '') || null,
+    lineMessageId: String(row['LINEメッセージID'] || '') || null
+  };
+}
+
+function sameStaffInbound_(a, b) {
+  if (a.lineMessageId && a.lineMessageId === b.lineMessageId) return true;
+  var aIds = [a.webhookEventId, a.contentWebhookEventId];
+  return [b.webhookEventId, b.contentWebhookEventId].some(function (id) {
+    return id && aIds.indexOf(id) >= 0;
+  });
+}
+
+function staffInboundAnswered_(entries, target) {
+  return entries.some(function (entry) {
+    return entry.inbound.some(function (message) {
+      return (message.id === target.id || sameStaffInbound_(message, target)) &&
+        staffAnswered_(entry.events, message.id);
+    });
+  });
+}
+
+function staffReplyCooldown_(events, userId) {
+  var until = events.reduce(function (latest, event) {
+    return event.type === 'reply' && event.lineUserId === userId ?
+      Math.max(latest, Number(event.retryNotBefore) || 0) : latest;
+  }, 0);
+  var remaining = until - Date.now();
+  return remaining > 0 ? Object.assign(staffError_('line_rate_limited', true), {
+    result: 'failed', retryAfterMs: remaining
+  }) : null;
 }
 
 function staffActiveSend_(events, userId) {
@@ -121,35 +155,30 @@ function staffCases_(rows, events) {
   });
 }
 
-function recordStaffInbound_(ev, userId, inquiryId) {
-  if (!ev.webhookEventId || !/^[0-9A-Z]{26}$/.test(ev.webhookEventId) || !staffLineMessageId_(ev.message)) return;
-  withStaffLock_(function () {
-    var rows = inquiryRowsOfUser_(userId);
-    var mode = staffOperatorSnapshot_(userId, rows);
-    if (mode.mode !== 'operator' || mode.inquiryId !== inquiryId) return;
-    var events = readStaffEvents_();
-    var lineMessageId = staffLineMessageId_(ev.message);
-    if (events.some(function (event) {
-      return event.webhookEventId === ev.webhookEventId ||
-        (event.lineUserId === userId && event.lineMessageId === lineMessageId);
-    }) || rows.some(function (row) {
-      return String(row['LINEイベントID']) === ev.webhookEventId || String(row['LINEメッセージID']) === lineMessageId;
-    })) return;
-    var entry = staffCases_(rows, events).find(function (value) { return value.item.inquiryId === inquiryId; });
-    if (!entry) return;
-    var event = newStaffEvent_(entry.item, 'inbound', null);
-    Object.assign(event, {
-      receivedAt: staffIso_(Number(ev.timestamp)) || event.at, webhookEventId: ev.webhookEventId,
-      lineMessageId: lineMessageId, verified: true, messageType: String(ev.message.type || 'message').slice(0, 30),
-      text: ev.message.type === 'text' ? String(ev.message.text || '').slice(0, 5000) : ''
-    });
-    if (entry.item.status === 'RESOLVED' && (!entry.item.completedAt || event.receivedAt > entry.item.completedAt)) {
-      event.fromStatus = 'RESOLVED';
-      event.toStatus = entry.item.assigneeId ? 'IN_PROGRESS' : 'UNHANDLED';
-      event.reopened = true;
-    }
-    writeStaffEvent_(event);
+function recordStaffInboundLocked_(ev, userId, inquiryId, rows) {
+  var lineMessageId = staffLineMessageId_(ev.message);
+  if (!ev.webhookEventId || !/^[0-9A-Z]{26}$/.test(ev.webhookEventId) || !lineMessageId) return;
+  var identity = { webhookEventId: ev.webhookEventId, lineMessageId: lineMessageId };
+  var events = readStaffEvents_();
+  if (events.some(function (event) {
+    return event.type === 'inbound' && event.lineUserId === userId && sameStaffInbound_(event, identity);
+  }) || rows.some(function (row) {
+    return sameStaffInbound_(staffIntakeIdentity_(row), identity);
+  })) return;
+  var entry = staffCases_(rows, events).find(function (value) { return value.item.inquiryId === inquiryId; });
+  if (!entry) return;
+  var event = newStaffEvent_(entry.item, 'inbound', null);
+  Object.assign(event, identity, {
+    receivedAt: staffIso_(Number(ev.timestamp)) || event.at,
+    verified: true, messageType: String(ev.message.type || 'message').slice(0, 30),
+    text: ev.message.type === 'text' ? String(ev.message.text || '').slice(0, 5000) : ''
   });
+  if (entry.item.status === 'RESOLVED' && (!entry.item.completedAt || event.receivedAt > entry.item.completedAt)) {
+    event.fromStatus = 'RESOLVED';
+    event.toStatus = entry.item.assigneeId ? 'IN_PROGRESS' : 'UNHANDLED';
+    event.reopened = true;
+  }
+  writeStaffEvent_(event);
 }
 
 function staffMessage_(event) {
@@ -322,13 +351,13 @@ function staffChatApi_(args) {
     if (args.op === 'assign_inquiry') return staffAssign_(args, entry);
     if (item.assigneeId && item.assigneeId !== args.actor) return staffError_('in_progress');
     if (args.op === 'complete_inquiry') return staffComplete_(args, entry);
-    var target = args.replyToMessageId;
-    if (target !== item.replyToMessageId || staffAnswered_(entry.events, target)) return staffConflict_(item);
+    var target = entry.inbound[entry.inbound.length - 1];
+    if (args.replyToMessageId !== target.id || staffInboundAnswered_(entries, target)) return staffConflict_(item);
     if (state.degraded) return staffError_('state_unavailable', true);
     if (state.mode !== 'operator') return staffError_('not_operator_mode');
     if (!isPushAllowed_(args.lineUserId)) return staffError_('user_blocked');
     if (!getProp_(PROP_KEYS.CHANNEL_ACCESS_TOKEN)) return staffError_('not_configured');
-    return staffReserveReply_(args, entry, target);
+    return staffReplyCooldown_(events, args.lineUserId) || staffReserveReply_(args, entry, target.id);
   });
   if (!result.delivery) return result;
   try {
@@ -421,7 +450,9 @@ function staffResumeReply_(args, event, rows, entries, events) {
     if (!entry) return staffError_('conversation_not_found');
     // LINE rejected the previous attempt. Check the original snapshot before making a new delivery attempt.
     var beforeSend = staffInquiry_(entry.row, entry.events.filter(function (candidate) { return candidate.id !== event.id; }));
-    if (!staffReplyVersionMatches_(args.expectedUpdatedAt, beforeSend.item, state)) return staffConflict_(entry.item);
+    var target = entry.inbound.find(function (message) { return message.id === event.replyToMessageId; });
+    if (!target || staffInboundAnswered_(entries, target) ||
+        !staffReplyVersionMatches_(args.expectedUpdatedAt, beforeSend.item, state)) return staffConflict_(entry.item);
     if (staffActiveSend_(events, args.lineUserId)) return staffError_('in_progress', true);
     if (state.degraded) return staffError_('state_unavailable', true);
     if (state.mode !== 'operator') return staffError_('not_operator_mode');
@@ -431,7 +462,12 @@ function staffResumeReply_(args, event, rows, entries, events) {
       !entry) {
     return Object.assign(staffReplyResult_(event, true, false), staffError_('reconciliation_required'));
   }
-  if (event.retryNotBefore > Date.now()) return staffReplyResult_(event, true, false);
+  var cooldown = staffReplyCooldown_(events, args.lineUserId);
+  if (cooldown) {
+    var waiting = staffReplyResult_(event, true, false);
+    waiting.retryAfterMs = cooldown.retryAfterMs;
+    return waiting;
+  }
   event.status = 'pending';
   event.errorCode = null;
   event.retryNotBefore = 0;
@@ -478,7 +514,7 @@ function staffReconcileReply_(args, entry, active) {
   if (!active || active.inquiryId !== entry.item.inquiryId || active.id !== args.replyMessageId ||
       active.leaseUntil > Date.now()) return staffConflict_(entry.item);
   Object.assign(active, {
-    status: args.outcome, updatedAt: new Date().toISOString(), leaseUntil: 0, retryNotBefore: 0,
+    status: args.outcome, updatedAt: new Date().toISOString(), leaseUntil: 0,
     sentAt: args.sentAt == null ? null : staffIso_(args.sentAt), errorCode: args.outcome === 'failed' ? 'confirmed_not_sent' : null,
     reconciledBy: args.actor
   });

@@ -371,3 +371,140 @@ test('LINE 429 の後に新着が入ると、同じキーでも古い対象に�
   assert.equal(chat(env, 'send_reply', args).error, 'conflict');
   assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
 });
+
+test('並行する引き継ぎと後日の再処理で、本文の受付と受付完了返信は一度だけ', () => {
+  const env = environment({ seed: false });
+  const original = webhook('message', { message: { type: 'text', id: '12345', text: '座席の色は？' } });
+  const first = webhook('postback', { postback: { data: 'a=inq_handoff' } });
+  const second = webhook('postback', { postback: { data: 'a=inq_handoff' } });
+  receive(env, [original]);
+  const cacheKey = 'last:' + user + ':source';
+  const cached = JSON.parse(env.cache.get(cacheKey));
+  let overlappingId;
+  env.setFetch((url) => {
+    if (url.endsWith('/message/reply')) {
+      // 1件目の受付完了応答中に、同じ本文を読んだ別の postback が受付に進む。
+      env.cache.set(cacheKey, JSON.stringify({ ...cached, eventId: second.webhookEventId }));
+      overlappingId = env.ctx.handoffLastMessage_(second, user);
+    }
+    return { code: 200 };
+  });
+  assert.equal(receive(env, [first]).ok, true);
+  const row = env.rows(sheet)[0];
+  assert.equal(overlappingId, row['受付ID']);
+  assert.equal(env.rows(sheet).length, 1);
+  assert.equal(row['本文LINEイベントID'], original.webhookEventId);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 2); // 元の案内と受付完了
+
+  env.cache.clear();
+  env.cache.set(cacheKey, JSON.stringify({ ...cached, messageId: '' }));
+  assert.equal(env.ctx.handoffLastMessage_(second, user), row['受付ID']);
+  assert.equal(env.rows(sheet).length, 1);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 2);
+});
+
+test('過去の重複受付が残っていても、別の受付・キー・担当者から同じ本文に再送できない', () => {
+  for (const shared of ['LINEメッセージID', '本文LINEイベントID']) {
+    const env = environment({ seed: false });
+    const otherId = 'INQ-20261210-0002';
+    const original = webhook('message', {});
+    const identity = shared === 'LINEメッセージID' ? '12345' : original.webhookEventId;
+    env.ctx.appendRow_(sheet, {
+      '受付ID': id, 'LINEユーザーID': user, '受付日時': '2026-01-01 00:00:00',
+      '自動返信有効': false, [shared]: identity
+    });
+    env.ctx.appendRow_(sheet, {
+      '受付ID': otherId, 'LINEユーザーID': user, '受付日時': '2026-01-01 00:00:01',
+      '自動返信有効': false, [shared === '本文LINEイベントID' ? 'LINEイベントID' : shared]: identity
+    });
+    const second = { ...replyArgs(inquiry(env, otherId).inquiry), actor: 'staff-b', idempotencyKey: 'idem_2222222222222222' };
+    env.setFetch(() => {
+      assert.equal(chat(env, 'send_reply', second).error, 'in_progress');
+      return { code: 200 };
+    });
+    assert.equal(chat(env, 'send_reply', replyArgs(inquiry(env).inquiry)).result, 'sent');
+    assert.equal(chat(env, 'send_reply', second).error, 'conflict');
+    assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
+  }
+});
+
+test('受信と Bot 再開が競合しても、有人対応に振り分けた本文は正しい受付に一度だけ残る', () => {
+  const env = environment();
+  const state = operator(env, 'get').state;
+  let locked = false;
+  env.ctx.LockService.getScriptLock = () => ({
+    tryLock() {
+      if (locked) return false;
+      locked = true;
+      return true;
+    },
+    releaseLock() { locked = false; }
+  });
+  const write = env.ctx.writeStaffEvent_;
+  const resume = () => operator(env, 'set', { actor: 'staff-a', mode: 'auto', ifStateToken: state.stateToken });
+  let overlap;
+  env.ctx.writeStaffEvent_ = (event) => {
+    if (event.type === 'inbound') overlap = resume();
+    return write(event);
+  };
+  const incoming = webhook('message', { message: { type: 'text', id: '12345', text: '切替直前の本文' } });
+  assert.equal(receive(env, [incoming]).ok, true);
+  assert.equal(overlap.error, 'internal_error');
+  assert.equal(resume().state.mode, 'auto');
+  assert.equal(receive(env, [incoming]).skipped, 1);
+  const events = inquiry(env).events.filter((event) => event.type === 'inbound');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].text, incoming.message.text);
+  assert.equal(events[0].verified, true);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 0);
+
+  env.ctx.writeStaffEvent_ = write;
+  const after = webhook('message', { message: { type: 'text', id: '12346', text: '予約' } });
+  assert.equal(receive(env, [after]).handled, 1);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 1);
+});
+
+test('履歴保存の一時障害では受信を再試行でき、再配信の本文を一度だけ保存する', () => {
+  const env = environment();
+  const incoming = webhook('message', { message: { type: 'text', id: '12345', text: '再配信される本文' } });
+  const write = env.ctx.writeStaffEvent_;
+  env.ctx.writeStaffEvent_ = () => { throw new Error('mock Sheets write failure'); };
+  assert.equal(receive(env, [incoming]).retryable, 1);
+  env.ctx.writeStaffEvent_ = write;
+  assert.equal(receive(env, [incoming]).handled, 1);
+  env.cache.clear();
+  assert.equal(receive(env, [incoming]).handled, 1);
+  const events = inquiry(env).events.filter((event) => event.type === 'inbound');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].text, incoming.message.text);
+  assert.equal(env.linePosts('/v2/bot/message/reply').length, 0);
+});
+
+test('429 の期限はキャッシュ消去と受付・送信キーの変更後も同じ宛先に適用する', () => {
+  const env = environment();
+  let now = Date.now();
+  env.ctx.Date = class extends Date {
+    static now() { return now; }
+  };
+  env.setFetch(() => ({ code: 429, headers: { 'Retry-After': '60' } }));
+  const original = replyArgs(inquiry(env).inquiry);
+  assert.equal(chat(env, 'send_reply', original).retryAfterMs, 60000);
+  env.cache.clear();
+  const retry = { ...replyArgs(inquiry(env).inquiry), idempotencyKey: 'idem_2222222222222222' };
+  assert.equal(chat(env, 'send_reply', retry).retryAfterMs, 60000);
+  const otherId = 'INQ-20261210-0002';
+  env.ctx.appendRow_(sheet, {
+    '受付ID': otherId, 'LINEユーザーID': user, '受付日時': '2026-01-02 00:00:00', '自動返信有効': false
+  });
+  const second = { ...replyArgs(inquiry(env, otherId).inquiry), idempotencyKey: 'idem_3333333333333333' };
+  now += 59999;
+  const waiting = chat(env, 'send_reply', second);
+  assert.equal(waiting.error, 'line_rate_limited');
+  assert.equal(waiting.retryable, true);
+  assert.equal(waiting.retryAfterMs, 1);
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 1);
+  now++;
+  env.setFetch(() => ({ code: 200 }));
+  assert.equal(chat(env, 'send_reply', second).result, 'sent');
+  assert.equal(env.linePosts('/v2/bot/message/push').length, 2);
+});

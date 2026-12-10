@@ -78,7 +78,8 @@ function runScenario() {
     steps.push(res);
     return res;
   };
-  const say = (t, src) => event('message', { message: { type: 'text', id: '1', text: t } }, src);
+  let messageSequence = 0;
+  const say = (t, src) => event('message', { message: { type: 'text', id: String(++messageSequence), text: t } }, src);
   const tap = (d, src) => event('postback', { postback: { data: d } }, src);
   const inq = () => e.rows('問い合わせ管理');
   const lastInq = () => inq()[inq().length - 1];

@@ -145,14 +145,6 @@ function handleInquiryInput_(ev, userId, text) {
     ack: key === OPERATOR_CATEGORY_KEY ? 'operator' : key === '4' ? 'charter' : 'inquiry' });
 }
 
-/**
- * 受付IDの予約（シート上の最大番号とキャッシュ上の採番済み番号の大きい方＋1）。
- * 応答 API 呼び出しの間ロックを保持しないため、同時受付でも同じ ID にならないよう採番だけをロック内で行う。
- */
-function reserveInquiryId_() {
-  return withLock_(reserveInquiryIdLocked_);
-}
-
 /** 受付IDの採番本体（ロック内で呼ぶこと。ロックは入れ子にしない） */
 function reserveInquiryIdLocked_() {
   return (function () {
@@ -165,24 +157,6 @@ function reserveInquiryIdLocked_() {
     cache.put(key, String(n), 21600);
     return 'INQ-' + day + '-' + ('000' + n).slice(-4);
   })();
-}
-
-/**
- * Webhook イベントごとに受付IDを予約する（同じイベントには同じ受付IDを返し、二重発行しない）。
- * 照合はロック内で、キャッシュ inqevt:<イベントID>（6時間）と「問い合わせ管理」の LINEイベントID 列の両方で行う。
- * @return {{id:string, dup:boolean}} dup=true は受付済み（同じ受付IDを案内するだけにする）
- */
-function reserveInquiryIdForEvent_(eventId) {
-  if (!eventId) return { id: reserveInquiryId_(), dup: false };
-  return withLock_(function () {
-    var cache = CacheService.getScriptCache();
-    var key = 'inqevt:' + eventId;
-    var known = cache.get(key) || findInquiryByEventId_(eventId);
-    if (known) return { id: known, dup: true };
-    var id = reserveInquiryIdLocked_();
-    cache.put(key, id, 21600);
-    return { id: id, dup: false };
-  });
 }
 
 /** 「担当者に送る」：直前の未一致メッセージを「その他のお問い合わせ」として受け付け、有人対応へ */
