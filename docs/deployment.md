@@ -35,6 +35,8 @@ GAS エディタで `src/gas` の各ファイルと同名のスクリプトフ�
 3. 発行された URL（`https://script.google.com/macros/s/.../exec`）を ID管理シートの `GAS_WEBAPP_URL` に入力（リレーの環境変数にも設定）。
 4. コード更新時は「デプロイを管理」→ 既存デプロイを編集 →「新バージョン」で URL を変えずに更新（`clasp deploy -i <deploymentId>` でも可）。
 
+- 今回の GAS のビルド ID は `2026-12-10.4` です。更新前に既存デプロイ版と `/exec` の `build` を控えます。更新後は `/exec` と管理メニュー「LINE接続チェック」のビルド表示を今回の版と照合します。切り戻しでは同じ URL で記録した復帰先の版と `build` を照合します。
+
 ## 任意：署名検証リレー（旧構成）
 
 > 標準の GAS単体構成では不要です（LINE の Webhook URL に GAS_WEBAPP_URL を直接指定）。署名検証が必要になった場合のみ実施し、本体GASのスクリプトプロパティに `WEBHOOK_MODE=relay` と `RELAY_SHARED_SECRET` を設定してください。
@@ -69,7 +71,7 @@ cp src/web/booking/config.example.json src/web/booking/config.json
 ```
 
 - `config.json` は `.gitignore` 済み。ホスティング側で配置してください。
-- 今回の GAS のビルド ID は `2026-12-10.3` です。更新後は `/exec` のヘルスチェックが返す `build` を照合します。LIFF の静的ファイル版は `2026-12-10.2` です。配信された `index.html` の `app.js` と `style.css` がともに `?v=2026-12-10.2` を参照することを確認します。GAS のビルドと LIFF のキャッシュ更新用バージョンは別々に管理します。
+- LIFF の静的ファイル版は `2026-12-10.2` です。配信された `index.html` の `app.js` と `style.css` がともに `?v=2026-12-10.2` を参照することを確認します。GAS のビルドと LIFF のキャッシュ更新用バージョンは別々に管理します。
 - 配備前に現在の `index.html`・`app.js`・`style.css` を一組で保存します。配備と切り戻しでは、対象版の3ファイルを一つのリリースとして反映します。反映後は、配信された HTML が参照する版の JS・CSS が取得できることを確認します。
 - 既存の予約サイトに同等の本人認証付きマイページがある場合は、この画面は使わず `予約確認URL` にそのページを設定してください。
 

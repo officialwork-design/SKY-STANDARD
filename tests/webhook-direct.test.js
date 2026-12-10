@@ -361,6 +361,15 @@ test('デプロイ済み Web アプリが旧コード（build なし）なら【
   assert.match(e.ctx.adminRun('diagnose').message, /◆ Web アプリの反映状況\n【NG】/);
 });
 
+test('直前ビルド 2026-12-10.3 を配備中なら版照合は【NG】', () => {
+  const e = buildEnv({ ok: true, build: '2026-12-10.3' });
+  e.setSetting('GAS_WEBAPP_URL', 'https://script.google.com/macros/s/AKfyDEPLOY/exec');
+  const result = e.ctx.adminRun('checkLine');
+  assert.equal(result.ok, false);
+  assert.match(result.message, /【NG】Web アプリが古い版です（デプロイ済み: 2026-12-10\.3/);
+  assert.match(e.ctx.adminRun('diagnose').message, /◆ Web アプリの反映状況\n【NG】/);
+});
+
 test('デプロイ済み Web アプリが同じ版なら【OK】', () => {
   const e = buildEnv(null);
   const b = e.ctx.APP.BUILD;

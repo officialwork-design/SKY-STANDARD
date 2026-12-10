@@ -56,6 +56,13 @@ test('operations deployment guide names the version reported by the GAS web app'
   assert.equal(expectedBuild[1], health.build);
 });
 
+test('staff LIVE deployment guide names the version reported by the GAS web app', () => {
+  const { env } = setup(undefined, { testBuild: true });
+  const { build } = JSON.parse(env.ctx.doGet().getContent());
+  const guide = fs.readFileSync(path.join(__dirname, '../docs/deployment-staff-live-notification-20261210.md'), 'utf8');
+  assert.equal(guide.match(/専用 `\/exec` の build `([^`]+)` を確認する/)?.[1], build);
+});
+
 test('LIFF deployment guide matches the GAS build and both static asset versions', () => {
   const { env } = setup();
   const { build } = JSON.parse(env.ctx.doGet().getContent());
