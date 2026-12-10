@@ -229,14 +229,17 @@ function handleGroupNotification_(req) {
     return { outcome: 'FAILED', error: 'GROUP_REQUEST_UNAUTHORIZED' };
   }
 
+  var staffDeadline = 0;
   if (staffLive) {
     if (getProp_('GROUP_NOTIFICATION_STAFF_LIVE') !== 'ON') {
       return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
     }
-    var age = Date.now() - Date.parse(p.occurredAt);
-    if (age < -APP.MAX_CLOCK_SKEW_MS) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
+    var occurredAt = Date.parse(p.occurredAt);
+    var now = Date.now();
+    if (occurredAt - now > APP.MAX_CLOCK_SKEW_MS) return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
     // Expire signed events before LINE's retry-key retention window can expire.
-    if (age >= GROUP_STAFF_LIVE_MAX_AGE_MS) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
+    staffDeadline = occurredAt + GROUP_STAFF_LIVE_MAX_AGE_MS;
+    if (now >= staffDeadline) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
   }
 
   var testGroupId = getProp_('GROUP_NOTIFICATION_TEST_GROUP_ID');
@@ -259,17 +262,29 @@ function handleGroupNotification_(req) {
     if (test && !groupNotificationTestChannelReady_(token, false, staffBot)) {
       return { outcome: 'FAILED', error: 'GROUP_CONFIGURATION_INVALID' };
     }
-    if (staffLive && (getProp_('GROUP_NOTIFICATION_STAFF_LIVE') !== 'ON' ||
-        getProp_('GROUP_NOTIFICATION_TEST') !== 'ON' || getProp_('GROUP_NOTIFICATION_LIVE') !== 'OFF')) {
-      return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
-    }
     var retryKey = staffLive
       ? deterministicUuid_(JSON.stringify([GROUP_STAFF_LIVE_ROUTE_VERSION, p.eventId, p.reservationId, p.type]))
       : p.retryKey;
-    var sent = pushMessage_(route.groupId, renderGroupNotification_(p, adminBase, test, staffLive), retryKey, true, token);
-    return { outcome: 'ACCEPTED', httpStatus: sent.status, requestId: sent.requestId, acceptedId: sent.acceptedId };
+    var message = renderGroupNotification_(p, adminBase, test, staffLive);
+    var send = function (deadline) {
+      var sent = pushMessage_(route.groupId, message, retryKey, true, token, deadline);
+      if (sent === null) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
+      return { outcome: 'ACCEPTED', httpStatus: sent.status, requestId: sent.requestId, acceptedId: sent.acceptedId };
+    };
+    if (!staffLive) return send();
+
+    return withLock_(function () {
+      var enabled = getProp_('GROUP_NOTIFICATION_STAFF_LIVE') === 'ON' &&
+        getProp_('GROUP_NOTIFICATION_TEST') === 'ON' && getProp_('GROUP_NOTIFICATION_LIVE') === 'OFF';
+      if (Date.now() >= staffDeadline) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
+      if (!enabled) return { outcome: 'FAILED', error: 'GROUP_DELIVERY_DISABLED' };
+      return send(staffDeadline);
+    });
   } catch (e) {
-    if (!(e instanceof LineApiError)) return { outcome: 'RETRY', error: 'GROUP_TRANSPORT_ERROR' };
+    if (!(e instanceof LineApiError)) {
+      if (staffLive && Date.now() >= staffDeadline) return { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' };
+      return { outcome: 'RETRY', error: 'GROUP_TRANSPORT_ERROR' };
+    }
     var meta = { requestId: e.requestId || null };
     if (e.status) meta.httpStatus = e.status;
     if (e.status === 409) return Object.assign(meta, { outcome: 'UNKNOWN', error: 'LINE_CONFLICT_UNVERIFIED' });

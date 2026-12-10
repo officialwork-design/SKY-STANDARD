@@ -39,8 +39,7 @@ function setup(types = ['REQUEST_RECEIVED'], options = {}) {
       regionId: 'tokyo', region: '東京', operatorId: 'operator-a', plan: '東京夜景周遊', options: [{ name: '花束', quantity: 2 }],
       customer: { name: 'PRIVATE NAME', email: 'private@example.com' }, managementReason: 'PRIVATE REASON' }
   };
-  function request(data = payload, signingSecret = secret) {
-    const ts = Date.now();
+  function request(data = payload, signingSecret = secret, ts = Date.now()) {
     const raw = JSON.stringify(data);
     const sig = crypto.createHmac('sha256', signingSecret).update('group_notification.v1.' + ts + '.' + raw).digest('hex');
     return { kind: 'group_notification', ts, payload: raw, sig };
@@ -573,7 +572,7 @@ const staffLiveFixture = () => {
     routeVersion: routeUuid(['group-notification-staff-live-v1', testGroup, adminBase, '@stafftest']),
     safeSnapshot: { ...payload.safeSnapshot, total: '50', staffLive: true, test: true }
   };
-  return { ...fixture, event, request: (data, signingSecret = staffSecret) => fixture.request(data, signingSecret) };
+  return { ...fixture, event, request: (data, signingSecret = staffSecret, ts) => fixture.request(data, signingSecret, ts) };
 };
 
 test('legacy reservation webhook stops even when the staff key is still in the old property', () => {
@@ -739,3 +738,54 @@ test('staff LIVE returns UNKNOWN when acceptance cannot be verified and refuses 
   assert.deepEqual(env.doPost(request(expired)), { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' });
   assert.equal(env.linePosts('/message/push').length, 1);
 });
+
+for (const phase of ['bot verification', 'lock acquisition', 'push preparation', '429 retry wait']) {
+  test(`staff LIVE stops at exactly 23 hours during ${phase}`, () => {
+    const { env, event, request } = staffLiveFixture();
+    env.props.GROUP_NOTIFICATION_STAFF_LIVE = 'ON';
+    const deadline = Date.parse(event.occurredAt) + 23 * 60 * 60 * 1000;
+    let now = deadline - (phase === '429 retry wait' ? 90000 : 1);
+    let locked = false;
+    let lockAttempts = 0;
+    const pushLocks = [];
+    env.ctx.Date = class extends Date {
+      static now() { return now; }
+    };
+    env.ctx.LockService.getScriptLock = () => ({
+      tryLock() {
+        lockAttempts++;
+        if (phase === 'lock acquisition') now = deadline;
+        locked = true;
+        return true;
+      },
+      releaseLock() { locked = false; }
+    });
+    if (phase === 'push preparation') {
+      const normalize = env.ctx.normalizeMessages_;
+      env.ctx.normalizeMessages_ = messages => {
+        now = deadline;
+        return normalize(messages);
+      };
+    }
+    env.setFetch(url => {
+      if (url.endsWith('/bot/info')) {
+        if (phase === 'bot verification') now = deadline;
+        return { code: 200, body: { basicId: '@stafftest' } };
+      }
+      pushLocks.push(locked);
+      return { code: 429, body: '{}', headers: { 'Retry-After': '90' } };
+    });
+    const send = () => env.doPost(request(event, undefined, now));
+    if (phase === '429 retry wait') {
+      const first = send();
+      assert.equal(first.outcome, 'RETRY');
+      assert.equal(first.delayMs, 90000);
+      now += first.delayMs;
+    }
+
+    assert.deepEqual(send(), { outcome: 'UNKNOWN', error: 'GROUP_STAFF_LIVE_WINDOW_ENDED' });
+    assert.equal(lockAttempts, 1);
+    assert.equal(locked, false);
+    assert.deepEqual(pushLocks, phase === '429 retry wait' ? [true] : []);
+  });
+}
