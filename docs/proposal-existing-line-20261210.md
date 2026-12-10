@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | 正式 WEB（Cloud Run）と LINE 通知ワーカー | `STAFF_LIVE_LINE_ALLOWED_UNTIL` | GAS と同じ UTC 期限。正式 WEB の起票時とワーカーの送信時に照合する。 |
 | WEB 通知ワーカー | `STAFF_LIVE_LINE_DESTINATION_ID` | 検証済み OPERATIONS の SS オペレーター宛先 `cmx30fzvt0001s601z0d14aew` と一致。 |
-| メイン GAS | `GROUP_NOTIFICATION_STAFF_LIVE_FROM` | 開窓時点の現在時刻を UTC ISO 8601（末尾 `Z`）で設定する。 |
-| メイン GAS | `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL` | 開始から最大3時間先の UTC ISO 8601（末尾 `Z`）。 |
+| メイン GAS | `GROUP_NOTIFICATION_STAFF_LIVE_FROM` | 開窓時点の現在時刻を UTC の `YYYY-MM-DDTHH:mm:ss.sssZ` 形式（`Date.toISOString()`）で設定する。 |
+| メイン GAS | `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL` | 開始から最大3時間先の UTC の `YYYY-MM-DDTHH:mm:ss.sssZ` 形式（`Date.toISOString()`）。 |
 | メイン GAS | `GROUP_NOTIFICATION_LIVE` | `ON` の間だけスタッフ通知を受理する。 |
 
 WEB は起票時と送信時に期限を照合し、WEB の許可窓が閉じていた期間のイベントを `SKIPPED / STAFF_LIVE_NOT_PERMITTED` で確定する。GAS は受信時と LINE プッシュ直前に、署名済み `occurredAt` が開始・終了の範囲内（両端を含む）、受信時刻が終了以下、窓の長さが3時間以内であることを確認する。条件を満たさない場合や設定・スタッフ識別条件が欠落した場合は `FAILED / STAFF_LIVE_NOT_PERMITTED` を返し、LINE プッシュを行わない。

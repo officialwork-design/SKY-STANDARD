@@ -568,9 +568,8 @@ function routeUuid(parts) {
   return hash.subarray(0, 16).toString('hex').replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
 }
 
-function staffLiveFixture(options) {
+function staffLiveFixture(options, now = Date.now()) {
   const { env, payload, route, request } = setup(['REQUEST_RECEIVED', 'REQUEST_APPROVED'], options);
-  const now = Date.now();
   env.ctx.Date = class extends Date {
     static now() { return now; }
   };
@@ -588,6 +587,36 @@ function staffLiveFixture(options) {
   return { env, event, payload, route, now, request: (data = event, signingSecret = secret, ts = now) =>
     request(data, signingSecret, ts) };
 }
+
+test('staff LIVE rejects signed impossible dates and noncanonical UTC timestamps inside the window', () => {
+  const now = Date.parse('2030-03-02T00:30:00.000Z');
+  const { env, event, request } = staffLiveFixture(undefined, now);
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = '2030-03-02T00:00:00.000Z';
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = '2030-03-02T01:00:00.000Z';
+  for (const occurredAt of [
+    '2030-02-30T00:20:00Z', '2030-02-30T00:20:00.000Z', '2030-03-01T24:00:00.000Z',
+    '2030-03-02T00:20:00Z', '2030-03-02T00:20:00.0Z', '2030-03-02T00:20:00.0000Z',
+    '2030-03-02T00:20:00.000', '2030-03-02T09:20:00.000+09:00', '2030-03-02T00:20:00.000Z\n'
+  ]) {
+    assert.deepEqual(env.doPost(request({ ...event, occurredAt })), staffDenied, JSON.stringify(occurredAt));
+  }
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.doPost(request({ ...event, occurredAt: '2030-03-02T00:20:00.000Z' })).outcome, 'ACCEPTED');
+  assert.equal(env.linePosts('/message/push').length, 1);
+});
+
+test('ordinary group notifications reject noncanonical and impossible event and flight timestamps', () => {
+  const { env, payload, request } = setup();
+  env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  const invalidEvent = { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
+  for (const value of ['2030-02-30T00:20:00.000Z', '2030-03-02T00:20:00Z', '2030-03-02T00:20:00.000+00:00']) {
+    assert.deepEqual(env.doPost(request({ ...payload, occurredAt: value })), invalidEvent, value);
+    assert.deepEqual(env.doPost(request({ ...payload, safeSnapshot: { ...payload.safeSnapshot, flightAt: value } })),
+      invalidEvent, value);
+  }
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(env.doPost(request()).outcome, 'ACCEPTED');
+});
 
 test('legacy reservation webhook remains stopped while LIVE is OFF and rejects staff LIVE identifiers while ON', () => {
   const { env, event } = staffLiveFixture();
@@ -626,19 +655,25 @@ test('staff LIVE requires the main signing key and rejects delivery from the iso
 });
 
 test('staff LIVE rejects missing, invalid, reversed and oversized UTC windows', () => {
-  const { env, request, now } = staffLiveFixture();
+  const now = Date.parse('2030-03-02T00:30:00.000Z');
+  const { env, request } = staffLiveFixture(undefined, now);
   for (const name of ['GROUP_NOTIFICATION_STAFF_LIVE_FROM', 'GROUP_NOTIFICATION_STAFF_LIVE_UNTIL']) {
     const original = env.props[name];
     delete env.props[name];
     assert.deepEqual(env.doPost(request()), staffDenied, name);
-    for (const value of ['', 'invalid', '2030-02-30T00:00:00Z', original.replace('Z', '+00:00')]) {
+    for (const value of [
+      '', 'invalid', original.replace('03-02', '02-30'), original.replace('.000', ''),
+      original.replace('.000', '.0'), original.replace('.000', '.0000'), original.slice(0, -1),
+      original.replace('Z', '+00:00'), ` ${original}`, `${original}\n`
+    ]) {
       env.props[name] = value;
-      assert.deepEqual(env.doPost(request()), staffDenied, name);
+      assert.deepEqual(env.doPost(request()), staffDenied, `${name}=${JSON.stringify(value)}`);
     }
     env.props[name] = original;
   }
   for (const [from, until] of [
     [now, now - 1],
+    [now, now],
     [now, now + 3 * hour + 1],
     [now - 3 * hour, now + 1]
   ]) {
@@ -821,7 +856,7 @@ test('LINE accepts a staff event once even when the response is lost and the del
   assert.equal(acceptedKeys.size, 1);
 });
 
-for (const scenario of ['window expires at lock', 'window closes during preparation',
+for (const scenario of ['window expires at lock', 'window closes during preparation', 'window becomes invalid during preparation',
   'LIVE stops during preparation', 'window moves forward during preparation', 'window expires before retry']) {
   test(`staff LIVE makes no further LINE call when ${scenario}`, () => {
     const fixture = staffLiveFixture();
@@ -849,6 +884,7 @@ for (const scenario of ['window expires at lock', 'window closes during preparat
     const normalize = env.ctx.normalizeMessages_;
     env.ctx.normalizeMessages_ = messages => {
       if (scenario === 'window closes during preparation') delete env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL;
+      if (scenario === 'window becomes invalid during preparation') env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL += ' ';
       if (scenario === 'LIVE stops during preparation') env.props.GROUP_NOTIFICATION_LIVE = 'OFF';
       if (scenario === 'window moves forward during preparation') {
         env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = new Date(deadline).toISOString();

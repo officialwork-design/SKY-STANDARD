@@ -7,8 +7,8 @@
 | 設定先 | 設定 | 内容 |
 | --- | --- | --- |
 | メイン GAS | `GROUP_NOTIFICATION_LIVE` | 初期配備は `OFF`。通常運営通知の承認後に `ON`。 |
-| メイン GAS | `GROUP_NOTIFICATION_STAFF_LIVE_FROM` | 初期配備および検証終了後は削除。開窓時点の現在時刻を UTC ISO 8601（末尾 `Z`）で設定する。 |
-| メイン GAS | `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL` | 初期配備および検証終了後は削除。開始時刻より未来かつ開始から最大3時間先の UTC ISO 8601（末尾 `Z`）を設定する。 |
+| メイン GAS | `GROUP_NOTIFICATION_STAFF_LIVE_FROM` | 初期配備および検証終了後は削除。開窓時点の現在時刻を UTC の `YYYY-MM-DDTHH:mm:ss.sssZ` 形式（`Date.toISOString()`）で設定する。 |
+| メイン GAS | `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL` | 初期配備および検証終了後は削除。開始時刻より未来かつ開始から最大3時間先の UTC の `YYYY-MM-DDTHH:mm:ss.sssZ` 形式（`Date.toISOString()`）を設定する。 |
 | メイン GAS | `GROUP_NOTIFICATION_ROUTES` | 通常運営ルートのキー `cmx30fzvt0001s601z0d14aew` が SS オペレーターの現行グループを指すことを確認する。有効状態、対象イベント、スコープを WEB と照合する。 |
 | メイン GAS | `GROUP_NOTIFICATION_ADMIN_BASE_URL` | 既存の認証付き HTTPS の `/admin/reservations`。WEB の `NOTIFICATION_GAS_ADMIN_BASE_URL` と完全一致させる。 |
 | メイン GAS / WEB | `RESERVATION_WEBHOOK_SECRET` | 既存の共有 HMAC 鍵（Secret v2）。値・署名・リクエスト本文はログへ転記しない。 |
@@ -21,7 +21,7 @@
 
 ## 実施順（APOLLO 案の手順3〜6）
 
-3. **メイン GAS を LIVE OFF で配備する。** LINE PR #4 の `6bc37040` と追補を含む版を使う。`npm test` の結果を確認し、現行デプロイ ID・版・アクセス設定と `/exec` のビルド ID を記録する。管理メニューが参照するメイン GAS の保存済みコード・マニフェストと `APP.BUILD` を控え、Web アプリのデプロイ版とは別に復元元として記録する。メイン GAS の許可窓の開始と終了、正式 WEB と LINE 通知ワーカーの期限がすべて未設定であることを照合し、`GROUP_NOTIFICATION_LIVE=OFF` で既存デプロイを更新する。メイン GAS の `/exec` の build `2026-12-10.6` を確認する。「LINE接続チェック」は疎通テストを断って Web アプリ版を照合し、「ID・URL設定チェック」と「トリガー状態確認」で管理メニューを点検する。固定参照版の場合は記録したライブラリ版を照合する。 [運営通知の配備と復元手順](deployment-group-notification-20261210.md)
+3. **メイン GAS を LIVE OFF で配備する。** LINE PR #4 の `6bc37040` と追補を含む版を使う。`npm test` の結果を確認し、現行デプロイ ID・版・アクセス設定と `/exec` のビルド ID を記録する。管理メニューが参照するメイン GAS の保存済みコード・マニフェストと `APP.BUILD` を控え、Web アプリのデプロイ版とは別に復元元として記録する。メイン GAS の許可窓の開始と終了、正式 WEB と LINE 通知ワーカーの期限がすべて未設定であることを照合し、`GROUP_NOTIFICATION_LIVE=OFF` で既存デプロイを更新する。メイン GAS の `/exec` の build `2026-12-10.7` を確認する。「LINE接続チェック」は疎通テストを断って Web アプリ版を照合し、「ID・URL設定チェック」と「トリガー状態確認」で管理メニューを点検する。固定参照版の場合は記録したライブラリ版を照合する。 [運営通知の配備と復元手順](deployment-group-notification-20261210.md)
 4. **承認後、通常運営通知を切り替える。** スタッフ通知窓を閉じたまま、新旧ワーカーと手動実行・再試行を停止し、進行中実行が0件であることを確認する。旧ワーカーの最終実行より先に、対象 Digest で版 `2` への混入照合と隔離を行い、取得・再試行可能な混入が0件であることを確認する。その後に旧ワーカーを最終実行し、停止後に進行中実行と旧経路の未送信が各0件であることを台帳で確認する。合意した UTC 開始時刻を WEB の `NOTIFICATION_GAS_FROM_TIME` に設定し、GAS を `GROUP_NOTIFICATION_LIVE=ON` にして対応済みワーカーだけを有効にする。実行版とスケジューラーの参照先を照合する。 [旧ワーカーとの混入照合](#旧ワーカーとの混入照合)
 5. **承認と SS オペレーターへの事前周知後、検証時間帯だけ二重鍵を開く。** 指定スタッフのメール許可リストを照合する。
    1. メイン GAS に現在の UTC 時刻を `GROUP_NOTIFICATION_STAFF_LIVE_FROM` として、共通の期限を `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL` として設定する。本番メイン GAS の Script Properties で両端と `GROUP_NOTIFICATION_LIVE=ON` の反映を照合し、反映時刻を記録する。
@@ -34,7 +34,7 @@
 
 - WEB は予約の同意版 `staff-live-payjp-v2-v1` で識別し、版 `7` のまま起票・取得・再試行する。WEB で起票時とワーカー送信時の有効な期限を照合し、WEB の許可窓が閉じていた期間のイベントは `SKIPPED / STAFF_LIVE_NOT_PERMITTED` で確定する。再度窓を開いても遡及送信しない。旧ワーカー（版 `2`・`6`）からの隔離は、復帰予定の Digest も含めて照合する。
 - 署名は既存の `group_notification.v1.<ts>.<payload>` に対する HMAC-SHA256。本文の `occurredAt` も署名対象。本文は版 `7`、`recipientKey: staff-live-line`、真偽値の `safeSnapshot.staffLive: true` と `safeSnapshot.test: true`、SS-予約番号、`REQUEST_RECEIVED` または `REQUEST_APPROVED` を使う。`routeVersion` は通常運営と同様に `JSON.stringify(["group-notification-v2", groupId, adminBase])` から既存の UUID v4 方式で生成する。
-- GAS は受信時と LINE プッシュ直前に、署名済みの `occurredAt` が `FROM` 以上かつ `UNTIL` 以下、受信時刻が `UNTIL` 以下、窓の長さが3時間以内であることを照合する。設定の欠落・不正、窓外の発生、期限切れ、スタッフ識別条件の欠落は `FAILED / STAFF_LIVE_NOT_PERMITTED` を返す。イベント発生時刻から23時間でも失効する。先行試行の受付結果が不明な場合は WEB 台帳で `UNKNOWN` を維持し、試行履歴と LINE の受信記録で照合する。
+- GAS は署名済みの `occurredAt` を受信時に、`FROM` と `UNTIL` を受信時と LINE プッシュ直前に検証する。各値は実在する UTC 日時の `Date.toISOString()` 形式と完全一致する必要がある。両時点で `occurredAt` が `FROM` 以上かつ `UNTIL` 以下、現在時刻が `UNTIL` 以下、窓の長さが0より大きく3時間以内であることを照合する。日時や設定の欠落・不正、窓外の発生、期限切れ、スタッフ識別条件の欠落は `FAILED / STAFF_LIVE_NOT_PERMITTED` を返す。イベント発生時刻から23時間でも失効する。先行試行の受付結果が不明な場合は WEB 台帳で `UNKNOWN` を維持し、試行履歴と LINE の受信記録で照合する。
 - WEB は配信本文と `retryKey` を固定し、GAS は `JSON.stringify(["group-notification-staff-live-v1", eventId, reservationId, type])` から同一イベントの LINE 用キーを生成する。LINE の 2xx と有効な受付 ID 付き 409 は `ACCEPTED`、受付 ID のない 409 は `UNKNOWN`。一時エラーの再試行は初回を含め最大6回で、両側の許可窓と23時間期限の範囲内に限る。結果不明の試行を新しいイベント・キーで再送しない。
 
 ## 旧ワーカーとの混入照合

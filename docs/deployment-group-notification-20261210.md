@@ -10,7 +10,7 @@
 
 1. `npm test` の結果を確認する。対象 GAS のスクリプト ID、現行バージョン 14、既存デプロイ ID、Web アプリのアクセス設定を制限された運用記録に控える。本番シートの「拡張機能 → Apps Script」で `SkyStandard` の参照先を開き、ライブラリ ID、`developmentMode`（`true` は HEAD、`false` は固定版）、`version`、管理メニューの復元元の版番号を控える。HEAD の場合は下記の `clasp pull --versionNumber 14` で版 14 のコードとマニフェストを配備前に取得し、管理メニューの復元元として保管する。配備前の HEAD に必要な変更がある場合は、その保存済みコードも別の空ディレクトリで `clasp pull` して控え、採用する復元元を配備前に確定する。
 2. 本番 GAS の `GROUP_NOTIFICATION_LIVE` が未設定または `OFF` であることを確認し、`OFF` を明示してから `clasp push` する。対象は `src/gas`。本番シートがライブラリ HEAD を参照する場合、保存済みコードの変更はこの時点で管理メニューにも反映される。固定版を参照する場合は配備前に記録した版で動作を確認する。
-3. Apps Script の「デプロイを管理」で既存 Web アプリを編集し、「新バージョン」で更新する。CLI を使う場合は `clasp deploy -i <既存デプロイID> -d "運営LINEグループ通知"`。既存デプロイの `/exec` URL、実行ユーザー、アクセス設定を確認する。「LINE接続チェック」の Web アプリ版表示で `2026-12-10.6` を確認する。
+3. Apps Script の「デプロイを管理」で既存 Web アプリを編集し、「新バージョン」で更新する。CLI を使う場合は `clasp deploy -i <既存デプロイID> -d "運営LINEグループ通知"`。既存デプロイの `/exec` URL、実行ユーザー、アクセス設定を確認する。「LINE接続チェック」の Web アプリ版表示で `2026-12-10.7` を確認する。
 
 ## 2. Script Properties を確認し、OFF のまま配備確認する
 
@@ -18,7 +18,7 @@
 
 - `GROUP_NOTIFICATION_LIVE`
 - `GROUP_NOTIFICATION_ROUTES`
-- `GROUP_NOTIFICATION_STAFF_LIVE_FROM` と `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL`（初期配備時は未設定）
+- `GROUP_NOTIFICATION_STAFF_LIVE_FROM` と `GROUP_NOTIFICATION_STAFF_LIVE_UNTIL`（初期配備時は未設定。開窓時の日時形式はスタッフ限定 LIVE の配備手順を参照）
 - `GROUP_NOTIFICATION_TEST_GROUP_ID`（既存の隔離試験用グループがある場合の除外 ID）
 - `GROUP_NOTIFICATION_ADMIN_BASE_URL`
 - `RESERVATION_WEBHOOK_SECRET`

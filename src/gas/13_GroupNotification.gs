@@ -36,18 +36,19 @@ function groupRecord_(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function groupIsoDate_(value) {
-  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
-    && isFinite(Date.parse(value));
+function groupUtcTime_(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return NaN;
+  var time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
 }
 
-function validGroupNotification_(p) {
+function validGroupNotification_(p, occurredAt) {
   if (!groupRecord_(p) || p.payloadVersion !== 1 || p.channel !== 'LINE' || p.audience !== 'OPERATIONS' ||
       typeof p.type !== 'string' || !Object.prototype.hasOwnProperty.call(GROUP_NOTIFICATION_TYPES, p.type) ||
       typeof p.eventId !== 'string' || !(GROUP_CUID_PATTERN.test(p.eventId) ||
         (p.type === 'FLIGHT_REMINDER' && GROUP_UUID_V4_PATTERN.test(p.eventId))) ||
       typeof p.reservationId !== 'string' || !GROUP_CUID_PATTERN.test(p.reservationId) ||
-      !groupIsoDate_(p.occurredAt) || typeof p.eventKey !== 'string' ||
+      !Number.isFinite(occurredAt) || typeof p.eventKey !== 'string' ||
       typeof p.recipientKey !== 'string' || !GROUP_ROUTE_KEY_PATTERN.test(p.recipientKey) ||
       typeof p.routeVersion !== 'string' || !GROUP_UUID_V4_PATTERN.test(p.routeVersion) ||
       typeof p.retryKey !== 'string' || !GROUP_UUID_V4_PATTERN.test(p.retryKey)) return false;
@@ -58,7 +59,7 @@ function validGroupNotification_(p) {
   }
   var s = p.safeSnapshot;
   return groupRecord_(s) && typeof s.number === 'string' && /^(SKY|TEST|SS)-[a-z0-9-]{1,60}$/i.test(s.number) &&
-    groupIsoDate_(s.flightAt) && Number.isInteger(s.passengers) && s.passengers > 0 && groupAmount_(s.total);
+    Number.isFinite(groupUtcTime_(s.flightAt)) && Number.isInteger(s.passengers) && s.passengers > 0 && groupAmount_(s.total);
 }
 
 function groupAmount_(value) {
@@ -124,7 +125,8 @@ function groupFlightDisplay_(date) {
 }
 
 function groupReservationFields_(snapshot) {
-  var flight = groupIsoDate_(snapshot.flightAt) ? groupFlightDisplay_(snapshot.flightAt) : {};
+  var flightAt = groupUtcTime_(snapshot.flightAt);
+  var flight = Number.isFinite(flightAt) ? groupFlightDisplay_(flightAt) : {};
   var options = Array.isArray(snapshot.options) ? snapshot.options.map(function (option) {
     var name = groupDisplayText_(groupRecord_(option) ? option.name : option);
     return name && groupRecord_(option) && Number.isSafeInteger(option.quantity) && option.quantity > 1
@@ -184,18 +186,15 @@ function hasStaffLiveIdentifier_(p) {
     p.routingPolicyVersion === GROUP_STAFF_LIVE_POLICY || p.recipientKey === GROUP_STAFF_LIVE_RECIPIENT);
 }
 
-function staffLiveUtcTime_(value) {
-  if (!groupIsoDate_(value) || !value.endsWith('Z')) return NaN;
-  var time = Date.parse(value);
-  return new Date(time).toISOString().slice(0, 19) === value.slice(0, 19) ? time : NaN;
-}
-
 /** 発生時刻を含む、有効なスタッフ通知窓の UTC 期限。 */
 function staffLiveNotificationDeadline_(occurredAt) {
   if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON' || getProp_('GROUP_NOTIFICATION_TEST') === 'ON') return NaN;
-  var from = staffLiveUtcTime_(getProp_('GROUP_NOTIFICATION_STAFF_LIVE_FROM'));
-  var until = staffLiveUtcTime_(getProp_('GROUP_NOTIFICATION_STAFF_LIVE_UNTIL'));
-  return from <= occurredAt && occurredAt <= until && until - from <= GROUP_STAFF_LIVE_MAX_WINDOW_MS ? until : NaN;
+  // 日時は空白も含めて保存値を検証する。
+  var props = PropertiesService.getScriptProperties();
+  var from = groupUtcTime_(props.getProperty('GROUP_NOTIFICATION_STAFF_LIVE_FROM'));
+  var until = groupUtcTime_(props.getProperty('GROUP_NOTIFICATION_STAFF_LIVE_UNTIL'));
+  return from < until && from <= occurredAt && occurredAt <= until &&
+    until - from <= GROUP_STAFF_LIVE_MAX_WINDOW_MS ? until : NaN;
 }
 
 /** BACK のワーカーは JSON の outcome を読み取り、同じ配信・試行行に反映する。 */
@@ -217,9 +216,10 @@ function handleGroupNotification_(req, receivedAt) {
 
   var staffLive = hasStaffLiveIdentifier_(p);
   var s = p && p.safeSnapshot;
+  var occurredAt = groupUtcTime_(p && p.occurredAt);
   if (!staffLive) {
     if (!enabled) return disabled;
-    if (!validGroupNotification_(p) || p.test !== undefined ||
+    if (!validGroupNotification_(p, occurredAt) || p.test !== undefined ||
         (p.routingPolicyVersion !== undefined &&
           (!Number.isSafeInteger(p.routingPolicyVersion) || p.routingPolicyVersion < 0))) {
       return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
@@ -241,11 +241,10 @@ function handleGroupNotification_(req, receivedAt) {
         !s || s.staffLive !== true || s.test !== true ||
         p.routingPolicyVersion !== GROUP_STAFF_LIVE_POLICY || p.recipientKey !== GROUP_STAFF_LIVE_RECIPIENT ||
         (p.type !== 'REQUEST_RECEIVED' && p.type !== 'REQUEST_APPROVED')) return staffNotPermitted;
-    if (!groupIsoDate_(p.occurredAt)) return staffNotPermitted;
-    var occurredAt = Date.parse(p.occurredAt);
+    if (!Number.isFinite(occurredAt)) return staffNotPermitted;
     staffDeadline = staffLiveNotificationDeadline_(occurredAt);
     if (!(receivedAt <= staffDeadline) || receivedAt - occurredAt >= GROUP_STAFF_LIVE_MAX_AGE_MS) return staffNotPermitted;
-    if (!validGroupNotification_(p) || occurredAt - receivedAt > APP.MAX_CLOCK_SKEW_MS) {
+    if (!validGroupNotification_(p, occurredAt) || occurredAt - receivedAt > APP.MAX_CLOCK_SKEW_MS) {
       return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
     }
     if (!RESERVATION_ID_V2_PATTERN.test(s.number)) return staffNotPermitted;
