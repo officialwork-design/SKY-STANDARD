@@ -1,0 +1,69 @@
+# スタッフ限定 LIVE 予約の LINE 通知
+
+スタッフ限定 LIVE の予約受付と承認を、承認済みテスト LINE グループへ送る。業務 ID 17 の 50 円プランを使う検証が対象。予約・課金・送信・本番切替はそれぞれの承認範囲内で実施し、一般受付は停止を維持する。
+
+## ENGINE との契約案
+
+WEB の現行スナップショットはスタッフ LIVE の LINE イベントを通常 LIVE と同じ版 `2` で保存し、スタッフ用トークンで LINE に直接送信する。以下の契約に合わせて起票・配信を変更し、専用 GAS への接続に切り替える。
+
+| `routingPolicyVersion` | 用途 |
+| --- | --- |
+| `0` | 配送対象外 |
+| `1` | MOCK LINE |
+| `2` | 通常 LIVE LINE |
+| `3` / `4` | TEST / LIVE メール |
+| `5` | デモ TEST LINE |
+| `6` | 顧客専用 LINE イベント・LINE リマインダー |
+| **`7`** | **スタッフ限定 LIVE LINE**。未使用番号として提案 |
+
+- 起票時はスタッフ LIVE の識別を予約の同意版から行い、LINE イベントを `2` に保存しない。新ワーカーの展開・取得・再試行は、専用経路で `7` と `staffLive: true` の両方を確認する。`7` は通常運営・顧客 LINE の展開や旧ワーカーの対象外にする。専用設定が欠ける場合は保留し、通常 GAS・直接 LINE 送信へのフォールバックを設けない。メールはスタッフ用許可リストと既存のメール経路で照合する。
+- 既存の署名付き `group_notification` を使う。外形は `{kind, ts, payload, sig}`、`ts` は Unix ミリ秒、`payload` は JSON 文字列、`sig` は HMAC-SHA256 の16進表記。署名対象は `group_notification.v1.<ts>.<payload>`。GAS の時刻許容差は ±5分。
+- 本文には既存の `payloadVersion: 1`、`channel: "LINE"`、`audience: "OPERATIONS"`、`eventId`、`eventKey`、`reservationId`、`occurredAt`、`routeVersion`、`retryKey` を含め、`routingPolicyVersion: 7` と `recipientKey: "staff-live-line"` を指定する。`safeSnapshot` に真偽値の `staffLive: true` と `test: true`、SS-予約番号、搭乗日時、人数、金額（円の数字文字列）を保持する。型検証・スナップショット作成時も識別子を保持する。種別は `REQUEST_RECEIVED` と `REQUEST_APPROVED` の2つのみ。
+- `routeVersion` は UTF-8 の `JSON.stringify(["group-notification-staff-live-v1", groupId, adminBase, botBasicId])` を SHA-256 でハッシュし、先頭16バイトの version・variant を UUID v4 形式に整える。既存 WEB の `groupRouteVersion` と同じ変換を使い、入力配列を上記に置き換える。3つの設定値は専用 GAS と完全一致させる。宛先 ID は送信ペイロードに記載しない。
+- 本文、宛先構成、配信行の `retryKey`（UUID v4）を固定し、再試行では署名時刻と署名のみを更新する。GAS はスタッフ LIVE の LINE 用キーを `JSON.stringify(["group-notification-staff-live-v1", eventId, reservationId, type])` から同じ UUID 方式で生成する。並行実行や同じイベントへの配信行の再作成でも LINE に同じキーを渡す。受付と承認は別のキーになる。イベント ID・発生時刻は不変とし、再起票で結果不明を解消しない。
+
+### 試行結果と再送
+
+| GAS の応答 | WEB ワーカーの扱い |
+| --- | --- |
+| `ACCEPTED` | LINE の 2xx、または有効な `X-Line-Accepted-Request-Id` 付き 409。配信行と試行履歴を更新し、再送を終える。端末の実受信は検証担当者が照合する。 |
+| `RETRY` | 一時的な 429、5xx、通信障害。バックオフと応答の `delayMs`（`Retry-After`）の長い方を採用し、同じ配信行を再試行する。GAS からの応答消失も同じ本文で再試行する。 |
+| `FAILED` | 署名・設定・ルート不一致、送信停止、月間クォータなど。原因コードを記録する。先行試行に結果不明があれば `UNKNOWN` を維持し、宛先やキーの変更を伴う再送は行わない。 |
+| `UNKNOWN` | 受付 ID のない 409、またはイベント発生から23時間の経過。試行履歴とテストグループの受信を照合し、再送を止める。 |
+
+自動再試行の上限は初回を含む6回かつイベント発生から23時間未満。GAS も発生時刻で期限を確認する。待機中に期限を超える場合はワーカーで終端化する。受付・承認には「テスト｜スタッフ限定 LIVE」、SS-予約番号、内部予約 ID、合計金額を表示し、「新規予約受付／承認待ち」と「予約確定」を区別する。
+
+## APOLLO 向け設定
+
+設定値の登録・照合は権限のある担当者が管理画面で行い、秘密値・署名・リクエスト本文を端末出力、チケット、作業ログへ転記しない。
+
+| 場所 | 設定名と用途 |
+| --- | --- |
+| 専用テスト GAS の Script Properties | `GROUP_NOTIFICATION_STAFF_LIVE=OFF` で初期配備。`ON` は承認後のみ。併せて `GROUP_NOTIFICATION_TEST=ON`、`GROUP_NOTIFICATION_LIVE=OFF` がスタッフ LIVE の送信条件。 |
+| 専用テスト GAS の Script Properties | `GROUP_NOTIFICATION_TEST_GROUP_ID` は署名検証済みのテストグループ ID。`GROUP_NOTIFICATION_STAFF_LIVE_BOT_BASIC_ID` は検証済みテストボットの Basic ID。`LINE_CHANNEL_ACCESS_TOKEN` はそのテストボット用。 |
+| 専用テスト GAS の Script Properties | `GROUP_NOTIFICATION_ROUTES` に最新の運営用グループ一覧を登録する。無効ルートも含め、テストグループ ID が1件でも一致すると停止する。`GROUP_NOTIFICATION_ADMIN_BASE_URL` は認証付き HTTPS の `/admin/reservations`。デモ TEST の `/admin/payjp-test/reservation` と設定を分ける。 |
+| 専用テスト GAS の Script Properties | `RESERVATION_WEBHOOK_SECRET` はスタッフ LIVE 専用 GAS とワーカーだけが共有する HMAC 鍵。通常運営 GAS や Phase 6a デモの鍵とは別にする。 |
+| Secret Manager / LINE ワーカー | スタッフ専用鍵の Secret リソース名の提案は `sky-standard-test-staff-live-reservation-webhook-secret`。固定バージョンを `STAFF_LIVE_RESERVATION_WEBHOOK_SECRET`（ENGINE との環境変数名案）として LINE ワーカーに注入し、通常運営用の `RESERVATION_WEBHOOK_SECRET` と分ける。個別承認後に当該実行主体へこの Secret の参照権限を付与する。 |
+| LINE ワーカー | 接続先と照合用設定の環境変数名案は `STAFF_LIVE_GAS_WEBAPP_URL`（専用 GAS の HTTPS `/exec`）、`STAFF_LIVE_GAS_ADMIN_BASE_URL`、`STAFF_LIVE_LINE_GROUP_ID`、`STAFF_LIVE_LINE_BOT_BASIC_ID`。宛先キー `staff-live-line` は通常運営ルートの JSON に登録しない。LINE トークンは専用 GAS 側に置く。 |
+| 通常運営 GAS | 関連版を反映する場合は `GROUP_NOTIFICATION_LIVE=OFF` でステージし、通常運営の有効化は個別承認で管理する。`GROUP_NOTIFICATION_STAFF_LIVE` を `OFF`、`GROUP_NOTIFICATION_TEST` を `OFF` または未設定とする。既存の署名鍵は運営用に維持する。 |
+
+### HMAC 鍵のローテーション
+
+1. 専用ワーカーの取得・送信を停止し、進行中の試行を待って台帳の結果を照合する。専用 GAS の `GROUP_NOTIFICATION_STAFF_LIVE=OFF` を確認する。鍵更新中に業務イベントを送ると確定失敗になるため、ワーカーを停止したまま進める。
+2. Secret Manager に新バージョンを登録し、専用 GAS の同名 Script Property（`RESERVATION_WEBHOOK_SECRET`）を新値に入れ替える。ワーカーの参照先を新しい固定バージョンへ更新する。両側が受け付ける鍵はそれぞれ1つ。既存の署名済みリクエストは再利用せず、同じ保存済み本文を新しい鍵と時刻で署名する。
+3. 承認済みの隔離試験で新設定を照合する。復帰時は GAS の送信有効化、ワーカー再開の順に行う。不具合時は停止状態で GAS とワーカーの両方を旧鍵へ戻す。復帰と切り戻し期間の終了を確認してから旧 Secret バージョンを無効化する。
+
+## 配備順
+
+1. **GAS 最新版を停止状態で配備する。** `npm test` とビルドを確認する。専用テスト GAS には `npm run test-env:build` の成果物を使い、専用のプロジェクト・シート・チャネルを使う。`GROUP_NOTIFICATION_STAFF_LIVE=OFF`、`GROUP_NOTIFICATION_LIVE=OFF`、`GROUP_NOTIFICATION_TEST=OFF` で配備し、`/exec` の build `2026-12-10.3` を確認する。本番 GAS の受信防御も更新対象なら `src/gas` のみを、既存の [運営通知の配備手順](deployment-group-notification-20261210.md) に沿って送信停止状態で配備する。
+2. **WEB 側の GAS 接続設定を準備する。** 専用 URL・設定・Secret の固定バージョンをワーカーに指定し、ジョブ／スケジューラーの切替前の Digest と GAS の直前バージョンを控える。スタッフ LIVE の受付ゲートと新ワーカーの実行は保留する。ENGINE の起票・ワーカー対応と GUARD のレビュー・CI を確認する。
+3. **テストグループを確認する。** 検証担当者は、テストボットの参加と署名検証済みの `join` 記録から設定されたグループ ID を照合する。専用ボットの Basic ID と全運営ルートの除外を確認する。設定照合には既存テスト記録とモックを使い、停止中の専用 `/exec` が `GROUP_DELIVERY_DISABLED` を返すことを確認する。業務予約イベントの実送信は手順6で行う。
+4. **承認後に専用 GAS の送信を有効化する。** 専用環境の `GROUP_NOTIFICATION_TEST=ON` と `GROUP_NOTIFICATION_STAFF_LIVE=ON` を設定する。`GROUP_NOTIFICATION_LIVE=OFF` を維持する。
+5. **通知ワーカーを切り替える。** 進行中の旧実行が終わったことと、専用番号 `7` の選択および専用 GAS への接続を確認してからスケジューラーを再開する。旧 Web の起票に対してはスタッフ LIVE の受付を閉じておく。
+6. **LINE とメールの実受信を照合する。** 承認された検証予約1件について受付・承認を行い、同じ SS-番号で、テストグループに LINE が各1件、許可されたアドレスにメールが規定どおり届くことを確認する。承認には実課金の個別承認が必要。運営グループへの配信行・送信が0件であることと、通常業務からの分離を確認する。
+
+## 旧ワーカーと切り戻し
+
+- 従来形式の署名付き通常運営通知は識別項目を省略できる。GAS は `staffLive: true`、専用番号、専用宛先キーのいずれかでスタッフ経路として扱い、全識別が揃わない場合は拒否する。通常運営 GAS はこれらと `test: true` を拒否する。デモ TEST は `test: true`、デモ専用の宛先キーと管理 URL で従来どおり判定する。
+- 新 Web と旧ワーカーの組み合わせでは版 `7` の起票を旧ワーカーは取得しない。新ワーカーと旧 Web／旧 GAS の組み合わせでは、専用契約に合致しないため配信を保留する。旧 Web が版 `2` にスタッフ LIVE を起票するリスクがあるため、スタッフ LIVE 受付は対応済み Web でのみ有効にする。切替前に、承認済みの手段で版 `2` に混入したスタッフ行と直接送信の履歴を照合し、該当行があれば旧ワーカーを再開する前に隔離する。識別子をすべて欠く旧ペイロードは通常通知と同形式のため、GAS 単独では予約を分類できない。
+- 切り戻しでは専用 GAS を `OFF` にし、スタッフ LIVE 受付と専用ワーカーを止め、進行中の実行と試行履歴を照合する。その後に承認済みの GAS 版・ワーカー Digest へ戻す。版 `7` のイベントを `2` に戻したり別宛先で再起票したりしない。GAS の停止設定は送信直前にも確認する。既に LINE に渡ったリクエストは台帳とテストグループの受信で照合する。

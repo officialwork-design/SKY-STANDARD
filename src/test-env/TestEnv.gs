@@ -76,20 +76,23 @@ function runGroupNotificationTest() {
 }
 
 /** 署名付きのスタッフ予約通知は、専用テストのビルドにだけルートを持つ。 */
-function groupNotificationTestRoute_(event, adminBase, groupId) {
+function groupNotificationTestRoute_(event, adminBase, groupId, staffLive) {
   if (event.safeSnapshot.test !== true) return null;
+  var recipientKey = staffLive ? GROUP_STAFF_LIVE_RECIPIENT : getProp_('GROUP_NOTIFICATION_TEST_RECIPIENT_KEY');
+  var adminPath = staffLive ? '/admin/reservations' : '/admin/payjp-test/reservation';
   if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'OFF' ||
       !GROUP_LINE_ID_PATTERN.test(groupId) ||
-      getProp_('GROUP_NOTIFICATION_TEST_RECIPIENT_KEY') !== event.recipientKey ||
-      !adminBase.endsWith('/admin/payjp-test/reservation') ||
+      recipientKey !== event.recipientKey ||
+      !adminBase.endsWith(adminPath) ||
       !RESERVATION_ID_V2_PATTERN.test(event.safeSnapshot.number)) return null;
   return { groupId: groupId, enabled: true, events: ['REQUEST_RECEIVED', 'REQUEST_APPROVED'], scopes: [{}] };
 }
 
-function groupNotificationTestChannelReady_(token, needSheet) {
+function groupNotificationTestChannelReady_(token, needSheet, expectedBot) {
   try {
     var info = testGuard_({ needSheet: needSheet, needLine: true, token: token });
-    return !!info && typeof info.basicId === 'string' && !!info.basicId.trim();
+    return !!info && typeof info.basicId === 'string' && !!info.basicId.trim() &&
+      (!expectedBot || info.basicId === expectedBot);
   } catch (e) {
     if (needSheet || e instanceof LineApiError) throw e;
     return false;
