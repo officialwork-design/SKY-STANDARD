@@ -253,6 +253,8 @@ function setupSheets_() {
         }
       });
       SECRET_KEYS.forEach(function (k) {
+        // スタッフ LIVE 専用鍵の設定は専用 GAS の配備手順で案内する。
+        if (k === PROP_KEYS.STAFF_LIVE_RESERVATION_WEBHOOK_SECRET) return;
         if (existingKeys.indexOf(k) === -1) {
           appendRow_(SHEETS.ID_MANAGEMENT, { '設定キー': k, '設定値': '', '分類': '秘密情報', '保存先・取扱い': 'GASスクリプトプロパティのみ',
             '説明': 'このシートに入力しない' });

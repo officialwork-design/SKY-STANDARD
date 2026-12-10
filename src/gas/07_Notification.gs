@@ -133,12 +133,16 @@ function reservationVars_(r) {
 
 function handleReservationEvent_(req) {
   var secret = requireProp_(PROP_KEYS.RESERVATION_WEBHOOK_SECRET);
+  if (safeEqual_(secret, getProp_(PROP_KEYS.STAFF_LIVE_RESERVATION_WEBHOOK_SECRET))) {
+    return { ok: false, error: 'not_configured' };
+  }
   if (!isFreshTimestamp_(req.ts)) return { ok: false, error: 'stale' };
   if (!safeEqual_(hmacHex_(String(req.ts) + '.' + String(req.payload || ''), secret), String(req.sig || '').toLowerCase())) {
     logWarn_('reservation_event.bad_signature', {});
     return { ok: false, error: 'bad_signature' };
   }
   var p = JSON.parse(req.payload || '{}');
+  if (hasStaffLiveIdentifier_(p)) return { ok: false, error: 'staff_live_route_unavailable' };
   var def = EVENT_TYPES[p.eventType];
   if (!def) return { ok: false, error: 'unknown_event_type' };
   if (!p.eventId) return { ok: false, error: 'event_id_required' };

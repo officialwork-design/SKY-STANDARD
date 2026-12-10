@@ -2,9 +2,10 @@
 
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
-const { createGasEnv } = require('./helpers/gas-env');
+const { createGasEnv, reservationEnvelope } = require('./helpers/gas-env');
 
 const group = 'C' + '1'.repeat(32);
 const testGroup = 'C' + 'a'.repeat(32);
@@ -13,6 +14,7 @@ const eventId = 'c' + 'b'.repeat(24);
 const adminBase = 'https://admin.example.com/admin/reservations';
 const key = crypto.randomUUID();
 const secret = 'mock-secret';
+const staffSecret = 'mock-staff-live-secret';
 
 function setup(types = ['REQUEST_RECEIVED'], options = {}) {
   const route = { groupId: group, enabled: true, events: types, scopes: [{ regionId: 'tokyo', operatorId: 'operator-a' }] };
@@ -37,14 +39,23 @@ function setup(types = ['REQUEST_RECEIVED'], options = {}) {
       regionId: 'tokyo', region: '東京', operatorId: 'operator-a', plan: '東京夜景周遊', options: [{ name: '花束', quantity: 2 }],
       customer: { name: 'PRIVATE NAME', email: 'private@example.com' }, managementReason: 'PRIVATE REASON' }
   };
-  function request(data = payload) {
+  function request(data = payload, signingSecret = secret) {
     const ts = Date.now();
     const raw = JSON.stringify(data);
-    const sig = crypto.createHmac('sha256', secret).update('group_notification.v1.' + ts + '.' + raw).digest('hex');
+    const sig = crypto.createHmac('sha256', signingSecret).update('group_notification.v1.' + ts + '.' + raw).digest('hex');
     return { kind: 'group_notification', ts, payload: raw, sig };
   }
   return { env, payload, request, route };
 }
+
+test('operations deployment guide names the version reported by the GAS web app', () => {
+  const { env } = setup();
+  const health = JSON.parse(env.ctx.doGet().getContent());
+  const guide = fs.readFileSync(path.join(__dirname, '../docs/deployment-group-notification-20261210.md'), 'utf8');
+  const expectedBuild = guide.match(/Web アプリ版表示で `([^`]+)` を確認する/);
+  assert.ok(expectedBuild, 'deployment guide must record the expected web app build');
+  assert.equal(expectedBuild[1], health.build);
+});
 
 test('group webhook is disabled by default and permits only signed, scoped operations delivery', () => {
   const { env, payload, request, route } = setup();
@@ -541,6 +552,7 @@ const staffLiveFixture = () => {
   Object.assign(env.props, {
     GROUP_NOTIFICATION_LIVE: 'OFF',
     GROUP_NOTIFICATION_TEST: 'ON',
+    STAFF_LIVE_RESERVATION_WEBHOOK_SECRET: staffSecret,
     GROUP_NOTIFICATION_STAFF_LIVE_BOT_BASIC_ID: '@stafftest'
   });
   const event = {
@@ -548,8 +560,37 @@ const staffLiveFixture = () => {
     routeVersion: routeUuid(['group-notification-staff-live-v1', testGroup, adminBase, '@stafftest']),
     safeSnapshot: { ...payload.safeSnapshot, total: '50', staffLive: true, test: true }
   };
-  return { ...fixture, event };
+  return { ...fixture, event, request: (data, signingSecret = staffSecret) => fixture.request(data, signingSecret) };
 };
+
+test('staff LIVE and ordinary signing keys cannot authorize each other’s webhook routes', () => {
+  const { env, event, request } = staffLiveFixture();
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE = 'ON';
+  const legacy = {
+    eventId: 'legacy-receipt', eventType: 'BOOKING_RECEIVED',
+    reservation: { reservationId: 'SKY-20300101-ABC123', lineUserId: 'U' + 'c'.repeat(32) }
+  };
+  delete env.props.RESERVATION_WEBHOOK_SECRET;
+  assert.equal(env.doPost(reservationEnvelope(legacy, staffSecret)).error, 'not_configured');
+  env.props.RESERVATION_WEBHOOK_SECRET = secret;
+  assert.equal(env.doPost(reservationEnvelope(legacy, staffSecret)).error, 'bad_signature');
+  assert.equal(env.doPost(reservationEnvelope({ ...legacy, safeSnapshot: { staffLive: true } }, secret)).error,
+    'staff_live_route_unavailable');
+  assert.equal(env.doPost(request(event, secret)).error, 'GROUP_REQUEST_UNAUTHORIZED');
+
+  const ordinary = setup();
+  ordinary.env.props.GROUP_NOTIFICATION_LIVE = 'ON';
+  ordinary.env.props.STAFF_LIVE_RESERVATION_WEBHOOK_SECRET = staffSecret;
+  assert.equal(ordinary.env.doPost(ordinary.request(ordinary.payload, staffSecret)).error, 'GROUP_REQUEST_UNAUTHORIZED');
+  env.props.RESERVATION_WEBHOOK_SECRET = staffSecret;
+  assert.equal(env.doPost(request(event)).error, 'GROUP_CONFIGURATION_INVALID');
+  assert.equal(env.doPost(reservationEnvelope(legacy, staffSecret)).error, 'not_configured');
+
+  assert.equal(env.rows('予約管理').length, 0);
+  assert.equal(env.rows('送信ログ').length, 0);
+  assert.equal(env.fetchCalls.length, 0);
+  assert.equal(ordinary.env.fetchCalls.length, 0);
+});
 
 test('operations GAS refuses each independent staff LIVE signal and preserves old signed payloads', () => {
   const { env, payload, request, route } = setup();
@@ -557,6 +598,7 @@ test('operations GAS refuses each independent staff LIVE signal and preserves ol
   env.props.GROUP_NOTIFICATION_STAFF_LIVE = 'ON';
   for (const event of [
     { ...payload, safeSnapshot: { ...payload.safeSnapshot, staffLive: true } },
+    { ...payload, safeSnapshot: { ...payload.safeSnapshot, staffLive: false } },
     { ...payload, safeSnapshot: { ...payload.safeSnapshot, test: true } },
     { ...payload, safeSnapshot: { ...payload.safeSnapshot, staffLive: 'true' } },
     { ...payload, routingPolicyVersion: 7 },
@@ -609,6 +651,7 @@ test('staff LIVE stays stopped by default and checks all classifiers, the group 
 
 test('staff LIVE retries 429, 5xx and network failures with the same event key and uses separate text for approval', () => {
   const { env, event, request } = staffLiveFixture();
+  delete env.props.RESERVATION_WEBHOOK_SECRET;
   env.props.GROUP_NOTIFICATION_STAFF_LIVE = 'ON';
   const results = [
     { code: 429, body: '{}', headers: { 'Retry-After': '90' } },
