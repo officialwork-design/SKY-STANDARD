@@ -57,6 +57,19 @@ test('operations deployment guide names the version reported by the GAS web app'
   assert.equal(expectedBuild[1], health.build);
 });
 
+test('LIFF deployment guide matches the GAS build and both static asset versions', () => {
+  const { env } = setup();
+  const { build } = JSON.parse(env.ctx.doGet().getContent());
+  const guide = fs.readFileSync(path.join(__dirname, '../docs/deployment.md'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '../src/web/booking/index.html'), 'utf8');
+  assert.equal(guide.match(/GAS のビルド ID は `([^`]+)`/)?.[1], build);
+  const staticVersion = guide.match(/LIFF の静的ファイル版は `([^`]+)`/)?.[1];
+  assert.ok(staticVersion, 'deployment guide must record the LIFF static asset version');
+  for (const file of ['app.js', 'style.css']) {
+    assert.ok(html.includes(`"${file}?v=${staticVersion}"`), `${file} must use the documented static asset version`);
+  }
+});
+
 test('group webhook is disabled by default and permits only signed, scoped operations delivery', () => {
   const { env, payload, request, route } = setup();
   assert.equal(env.doPost(request()).error, 'GROUP_DELIVERY_DISABLED');
@@ -562,6 +575,30 @@ const staffLiveFixture = () => {
   };
   return { ...fixture, event, request: (data, signingSecret = staffSecret) => fixture.request(data, signingSecret) };
 };
+
+test('legacy reservation webhook stops even when the staff key is still in the old property', () => {
+  const { env } = staffLiveFixture();
+  delete env.props.STAFF_LIVE_RESERVATION_WEBHOOK_SECRET;
+  env.props.RESERVATION_WEBHOOK_SECRET = staffSecret;
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE = 'OFF';
+  const legacy = {
+    eventId: 'legacy-stopped', eventType: 'BOOKING_RECEIVED',
+    reservation: { reservationId: 'SKY-20300101-ABC123', lineUserId: 'U' + 'c'.repeat(32) }
+  };
+  const request = reservationEnvelope(legacy, staffSecret);
+
+  for (const testFlag of ['OFF', 'ON']) {
+    env.props.GROUP_NOTIFICATION_TEST = testFlag;
+    assert.deepEqual(env.doPost(request), { ok: false, error: 'delivery_disabled' });
+  }
+  assert.equal(env.rows('予約管理').length, 0);
+  assert.equal(env.rows('送信ログ').length, 0);
+  assert.equal(env.fetchCalls.length, 0);
+
+  delete env.props.RESERVATION_WEBHOOK_SECRET;
+  env.props.STAFF_LIVE_RESERVATION_WEBHOOK_SECRET = staffSecret;
+  assert.deepEqual(env.doPost(request), { ok: false, error: 'not_configured' });
+});
 
 test('staff LIVE and ordinary signing keys cannot authorize each other’s webhook routes', () => {
   const { env, event, request } = staffLiveFixture();
