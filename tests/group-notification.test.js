@@ -909,3 +909,18 @@ for (const scenario of ['window expires at lock', 'window closes during preparat
     assert.equal(env.fetchCalls.length, retry ? 1 : 0);
   });
 }
+
+test('staff LIVE requires FROM <= now at receipt and immediately before sending (LINK review)', () => {
+  const now = Date.parse('2030-03-02T00:30:00.000Z');
+  const { env, event, request } = staffLiveFixture(undefined, now);
+  // 発生時刻は窓内だが、受信時刻は FROM より前（許容クロックスキュー内）
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = '2030-03-02T00:30:30.000Z';
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_UNTIL = '2030-03-02T01:30:00.000Z';
+  const early = { ...event, occurredAt: '2030-03-02T00:30:40.000Z' };
+  assert.deepEqual(env.doPost(request(early)), staffDenied);
+  assert.equal(env.fetchCalls.length, 0);
+  // 受信時刻・送信直前とも窓内なら送信する
+  env.props.GROUP_NOTIFICATION_STAFF_LIVE_FROM = '2030-03-02T00:00:00.000Z';
+  assert.equal(env.doPost(request({ ...event, occurredAt: '2030-03-02T00:20:00.000Z' })).outcome, 'ACCEPTED');
+  assert.equal(env.linePosts('/message/push').length, 1);
+});
