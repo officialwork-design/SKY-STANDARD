@@ -37,6 +37,8 @@
 var OPERATOR = {
   PROP_PREFIX: 'OPERATOR_MODE:',
   CATEGORY_LABEL: 'オペレーター相談',
+  /** 管理画面（有人対応状態 API）から有人対応に切り替えたときの「種別」 */
+  WEB_CATEGORY_LABEL: '有人対応（管理画面）',
   /** 対応状況の選択肢（記録用。自動返信の有効／停止は「自動返信有効」列だけで決まる） */
   STATUSES: ['未対応', '対応中', 'お客様回答待ち', '見積・社内確認中', '完了', 'キャンセル・取下げ'],
   /** 旧版の移行で「対応済み」とみなす値（旧版は「対応完了」を使っていた） */
@@ -506,4 +508,229 @@ function ensureInquiryStatusValidation_() {
   var a = set('対応状況', OPERATOR.STATUSES);
   var b = set(OPERATOR.COL, OPERATOR.FLAG_VALUES);
   return a && b;
+}
+
+/* ---------- 有人対応状態 API（SKY STANDARD 管理画面との連携） ---------- */
+
+/**
+ * ■ 役割分担
+ *   正本は GAS（この「問い合わせ管理」の自動返信有効列）。管理画面（Cloud Run）は状態を持たず、
+ *   この API で照会し、担当者が明示的に操作したときだけ切り替える。LINE のメッセージ受信では状態を変えない。
+ *
+ * ■ 要求（doPost に JSON で送る。HTTP ステータスは常に 200 なので、結果は JSON の ok / result / error で判定する）
+ *   { kind:'operator_state', ts:<epoch ms>, body:'<JSON 文字列>', sig: base64(HMAC_SHA256(OPERATOR_API_SECRET, ts + "." + body)) }
+ *   body:
+ *     照会 { v:1, kind:'operator_state', op:'get', requestId, lineUserId | lineUserIds:[…最大100] }
+ *     切替 { v:1, kind:'operator_state', op:'set', requestId, lineUserId, mode:'operator'|'auto', actor, reason?, ifStateToken? }
+ *
+ * ■ 安全側の動作
+ *   - 状態はシートから判定する。シートを読めない場合は内部記録（スクリプトプロパティ）で判定し degraded:true を返す。
+ *     この場合、切替は行わない（error:'state_unavailable'、再試行可）。
+ *   - 切替は「目標の状態にする」操作（トグルではない）。同じ要求の再送・リプレイで状態が変わり続けることはない。
+ *   - ifStateToken を付けると、照会時から状態が変わっていた場合に result:'conflict' で何もしない（同時操作対策）。
+ */
+
+/**
+ * 顧客1人の有人対応状態（読み取りのみ。シート・プロパティは変更しない）。
+ * @return {{lineUserId:string, mode:string, autoReplyEnabled:boolean, source:string, degraded:boolean,
+ *   inquiryId:string|null, since:string|null, suppressedCount:number, lastSuppressedAt:string|null,
+ *   invalidFlagRows:number, stateToken:string}}
+ *   mode: 'operator'（自動返信停止・担当者が返信）/ 'auto'（Bot が自動返信）
+ *   source: 'sheet'（自動返信有効の判定行）/ 'default'（判定行なし＝既定の自動返信）/ 'property_fallback'（シートを読めず内部記録で判定）
+ */
+function getOperatorStateFor_(userId) {
+  var st = getOperatorState_(userId);
+  var out = { lineUserId: userId, degraded: false, invalidFlagRows: 0, inquiryId: null, since: null,
+    suppressedCount: Number(st && st.n) || 0, lastSuppressedAt: st && st.last ? new Date(Number(st.last)).toISOString() : null };
+  var rows;
+  try {
+    rows = inquiryRowsOfUser_(userId);
+  } catch (e) {
+    logError_('operator.status_check_failed', e, { id: st && st.id }, { cause: CAUSE.INQUIRY_FAILED, result: '状態を内部記録で判定' });
+    out.degraded = true;
+    out.source = 'property_fallback';
+    out.autoReplyEnabled = !st;
+    out.mode = st ? 'operator' : 'auto';
+    out.inquiryId = st && st.id ? String(st.id) : null;
+    out.since = st && st.since ? new Date(Number(st.since)).toISOString() : null;
+    out.stateToken = operatorStateToken_(out.mode, out.inquiryId, 'fallback');
+    return out;
+  }
+  var d = decideAutoReply_(rows);
+  out.invalidFlagRows = d.invalid.length;
+  out.autoReplyEnabled = d.enabled;
+  out.mode = d.enabled ? 'auto' : 'operator';
+  out.source = d.row ? 'sheet' : 'default';
+  out.inquiryId = d.row ? String(d.row['受付ID'] || '') || null : null;
+  if (!d.enabled) {
+    var t = st && st.since ? new Date(Number(st.since)) : parseEventTime_(d.row && d.row['受付日時']);
+    out.since = t ? t.toISOString() : null;
+  }
+  // 受付ID だけでは同じ行の TRUE↔FALSE の往復を区別できないため、行番号と値も含める
+  out.stateToken = operatorStateToken_(out.mode, out.inquiryId, d.row ? d.row.__row + ':' + String(d.row[OPERATOR.COL]) : 'none');
+  return out;
+}
+
+/** 状態の識別子（ifStateToken 用）。中身に意味はなく、状態が変われば変わる */
+function operatorStateToken_(mode, inquiryId, extra) {
+  var d = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, 'opstate|' + mode + '|' + (inquiryId || '') + '|' + extra, Utilities.Charset.UTF_8);
+  return 'st_' + d.slice(0, 9).map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
+}
+
+/**
+ * 顧客の有人対応状態を切り替える（目標の状態にする。冪等）。ロック内で 判定 → 変更 → 再判定 を行う。
+ *   operator：「問い合わせ管理」に 自動返信有効=FALSE の行を追加（種別「有人対応（管理画面）」、受付IDを発行）し、内部記録を作成。
+ *             利用者への LINE 送信・運営通知はしない。
+ *   auto    ：その顧客の 自動返信有効=FALSE の行をすべて TRUE にし、内部記録を削除（管理メニュー「自動返信の再開」と同じ処理）。
+ * @param {{actor:string, reason?:string, requestId:string, ifStateToken?:string}} o
+ * @return {{result:string, before:Object, state:Object, inquiryId?:string, changedRows?:string[]}}
+ *   result: 'changed' / 'unchanged' / 'conflict' / 'state_unavailable'
+ */
+function setOperatorModeFor_(userId, mode, o) {
+  return withLock_(function () {
+    var before = getOperatorStateFor_(userId);
+    if (before.degraded) return { result: 'state_unavailable', before: before, state: before };
+    if (o.ifStateToken && o.ifStateToken !== before.stateToken) return { result: 'conflict', before: before, state: before };
+    if (before.mode === mode) return { result: 'unchanged', before: before, state: before };
+    var out = { result: 'changed', before: before };
+    if (mode === 'operator') {
+      var id = reserveInquiryIdLocked_();
+      var row = { '受付ID': id, 'LINEユーザーID': userId, '受付日時': nowString_(), '種別': OPERATOR.WEB_CATEGORY_LABEL,
+        '内容': '', '対応状況': '対応中', '担当者': o.actor, '回答日時': '',
+        '備考': [OPERATOR.NOTE_ACTIVE, '管理画面から切替（requestId ' + o.requestId + '）', o.reason ? '理由：' + o.reason : ''].filter(String).join(' / ') };
+      row[OPERATOR.COL] = false;
+      appendRow_(SHEETS.INQUIRIES, row);
+      setOperatorState_(userId, { id: id, since: Date.now(), n: 0, by: 'web' });
+      out.inquiryId = id;
+    } else {
+      var changed = [];
+      inquiryRowsOfUser_(userId).forEach(function (r) {
+        if (parseAutoReplyFlag_(r[OPERATOR.COL]) === false) {
+          var p = {}; p[OPERATOR.COL] = true;
+          updateRow_(SHEETS.INQUIRIES, r.__row, p);
+          changed.push(String(r['受付ID']));
+        }
+      });
+      releaseOperatorMode_(userId, 'web');
+      out.changedRows = changed;
+    }
+    out.state = getOperatorStateFor_(userId);
+    return out;
+  }, 10000);
+}
+
+/**
+ * 有人対応状態 API の入口（doPost の kind:'operator_state'）。常に JSON オブジェクトを返す（例外を投げない）。
+ * 結果は ok / result / error で判定する（GAS Web アプリは HTTP ステータスを選べないため）。
+ */
+function handleOperatorStateRequest_(req) {
+  var started = Date.now();
+  var res;
+  try {
+    res = operatorStateRequest_(req, started);
+  } catch (e) {
+    logError_('operator_api.failed', e, {}, { cause: CAUSE.INTERNAL_ERROR, result: '失敗（状態は変更していない可能性あり）' });
+    res = operatorApiError_('internal_error', true, '');
+  }
+  res.kind = 'operator_state';
+  res.v = OPERATOR_API.VERSION;
+  res.build = APP.BUILD;
+  res.serverTime = new Date().toISOString();
+  return res;
+}
+
+function operatorApiError_(code, retryable, requestId) {
+  return { ok: false, error: code, retryable: !!retryable, requestId: requestId || null };
+}
+
+function operatorStateRequest_(req, started) {
+  var secret = getProp_(PROP_KEYS.OPERATOR_API_SECRET);
+  if (!secret) {
+    logIncident_(LOG_LEVEL.CONFIG_WARNING, 'operator_api.not_configured', '有人対応状態 API の要求を受けましたが、スクリプトプロパティ OPERATOR_API_SECRET が未設定のため処理していません。',
+      { cause: CAUSE.CONFIG_MISSING, settingKeys: ['OPERATOR_API_SECRET'], result: '拒否' });
+    return operatorApiError_('not_configured', false, '');
+  }
+  var body = req.body;
+  if (typeof body !== 'string' || !body || body.length > OPERATOR_API.MAX_BODY_CHARS) return operatorApiError_('bad_request', false, '');
+  if (!isFreshTimestamp_(req.ts)) {
+    logWarn_('operator_api.stale', {});
+    return operatorApiError_('stale', false, '');
+  }
+  if (!safeEqual_(hmacBase64_(String(req.ts) + '.' + body, secret), String(req.sig || ''))) {
+    logIncident_(LOG_LEVEL.WARNING, 'operator_api.unauthorized', '有人対応状態 API の署名が一致しない要求を拒否しました（共有シークレットの不一致、または不正な要求）。',
+      { cause: CAUSE.API_UNAUTHORIZED, settingKeys: ['OPERATOR_API_SECRET'], result: '拒否' });
+    return operatorApiError_('unauthorized', false, '');
+  }
+  var p;
+  try { p = JSON.parse(body); } catch (e) { return operatorApiError_('bad_request', false, ''); }
+  if (!p || typeof p !== 'object' || p.kind !== 'operator_state' || Number(p.v) !== OPERATOR_API.VERSION) return operatorApiError_('bad_request', false, '');
+  var requestId = String(p.requestId || '');
+  if (!OPERATOR_API.REQUEST_ID_PATTERN.test(requestId)) return operatorApiError_('bad_request', false, '');
+
+  // 再送・リプレイ：同じ requestId には（本文が同じなら）前回と同じ結果を返し、処理をやり直さない
+  var cache = CacheService.getScriptCache();
+  var key = 'opapi:' + requestId;
+  var bodyHash = hashForLog_(body);
+  var prev = cache.get(key);
+  if (prev) {
+    var saved = JSON.parse(prev);
+    if (saved.h !== bodyHash) return operatorApiError_('request_id_reused', false, requestId);
+    saved.r.replayed = true;
+    return saved.r;
+  }
+
+  var res;
+  if (p.op === 'get') res = operatorApiGet_(p, requestId);
+  else if (p.op === 'set') res = operatorApiSet_(p, requestId, started);
+  else return operatorApiError_('bad_request', false, requestId);
+  // 再試行してよい失敗（ロック待ち・シート読み取り不可）は覚えない（次の再送で処理する）
+  if (res.ok || !res.retryable) {
+    try { cache.put(key, JSON.stringify({ h: bodyHash, r: res }), OPERATOR_API.REQUEST_TTL_SEC); } catch (e) { /* 結果が大きすぎる等。冪等な操作のため致命的ではない */ }
+  }
+  return res;
+}
+
+function isLineUserId_(s) {
+  return /^U[0-9a-f]{32}$/.test(String(s || ''));
+}
+
+function operatorApiGet_(p, requestId) {
+  var ids = Array.isArray(p.lineUserIds) ? p.lineUserIds : (p.lineUserId ? [p.lineUserId] : []);
+  if (!ids.length || ids.length > OPERATOR_API.MAX_USER_IDS || !ids.every(isLineUserId_)) return operatorApiError_('bad_request', false, requestId);
+  var seen = {};
+  var states = ids.filter(function (u) { if (seen[u]) return false; seen[u] = true; return true; }).map(getOperatorStateFor_);
+  logInfo_('operator_api.get', { count: states.length, degraded: states.filter(function (s) { return s.degraded; }).length });
+  var res = { ok: true, op: 'get', requestId: requestId, result: 'ok' };
+  if (Array.isArray(p.lineUserIds)) res.states = states; else res.state = states[0];
+  return res;
+}
+
+function operatorApiSet_(p, requestId, started) {
+  var userId = String(p.lineUserId || '');
+  var mode = String(p.mode || '');
+  var actor = String(p.actor || '');
+  var reason = String(p.reason || '').replace(/[\r\n\t]+/g, ' ').substring(0, OPERATOR_API.REASON_MAX_CHARS);
+  if (!isLineUserId_(userId) || (mode !== 'operator' && mode !== 'auto') || !OPERATOR_API.ACTOR_PATTERN.test(actor)) {
+    return operatorApiError_('bad_request', false, requestId);
+  }
+  if (p.ifStateToken != null && !/^st_[0-9a-f]{18}$/.test(String(p.ifStateToken))) return operatorApiError_('bad_request', false, requestId);
+  var r;
+  try {
+    r = setOperatorModeFor_(userId, mode, { actor: actor, reason: reason, requestId: requestId, ifStateToken: p.ifStateToken ? String(p.ifStateToken) : '' });
+  } catch (e) {
+    if (/ロックを取得できませんでした/.test(String(e && e.message))) return operatorApiError_('busy', true, requestId);
+    throw e;
+  }
+  auditOperatorStateChange_({ requestId: requestId, userId: userId, actor: actor, from: r.before.mode, to: mode, result: r.result,
+    inquiryId: r.inquiryId || (r.changedRows || []).join(','), ms: Date.now() - started });
+  if (r.result === 'state_unavailable') {
+    var e1 = operatorApiError_('state_unavailable', true, requestId);
+    e1.state = r.state;
+    return e1;
+  }
+  var res = { ok: r.result !== 'conflict', op: 'set', requestId: requestId, result: r.result, previousMode: r.before.mode, state: r.state };
+  if (r.result === 'conflict') { res.error = 'conflict'; res.retryable = false; }
+  if (r.inquiryId) res.inquiryId = r.inquiryId;
+  if (r.changedRows) res.releasedInquiryIds = r.changedRows;
+  return res;
 }

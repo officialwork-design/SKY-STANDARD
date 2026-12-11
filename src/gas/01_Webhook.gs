@@ -38,6 +38,8 @@
  *   - { kind:'line_webhook' }      : リレー経由（署名検証済み）
  *   - { kind:'liff_api' }          : 予約確認画面（ID トークンをサーバー側で検証）
  *   - { kind:'reservation_event' } : 予約サイトからの予約イベント（HMAC 署名）
+ *   - { kind:'operator_state' }    : 有人対応状態の照会・切替（SKY STANDARD 管理画面。OPERATOR_API_SECRET の HMAC。12_Operator.gs）
+ *   - { kind:'chat_api' }          : 会話一覧・履歴・管理者返信（SKY STANDARD 管理画面。CHAT_API_SECRET の HMAC。13_Chat.gs）
  */
 
 /** Webhook の受信方式 */
@@ -87,6 +89,10 @@ function doPost(e) {
 
   try {
     if (req.kind === 'line_webhook') return jsonOut_(handleRelayedWebhook_(req));
+    // 有人対応状態の照会・切替（SKY STANDARD 管理画面から。12_Operator.gs。line_webhook とは別の鍵で認証）
+    if (req.kind === 'operator_state') return jsonOut_(handleOperatorStateRequest_(req));
+    // 会話一覧・履歴・管理者返信（SKY STANDARD 管理画面から。13_Chat.gs。別の鍵で認証）
+    if (req.kind === 'chat_api') return jsonOut_(handleChatApiRequest_(req));
     if (req.kind === 'liff_api') return jsonOut_(handleLiffApi_(req));
     if (req.kind === 'reservation_event') return jsonOut_(handleReservationEvent_(req));
     if (req.kind === 'group_notification') return jsonOut_(handleGroupNotification_(req, receivedAt));
@@ -290,6 +296,8 @@ function processLineEvents_(events, trust) {
         retryable++;
       }
     } finally {
+      // 受信メッセージをメッセージログへ保存（自動返信の後。署名検証済み、または応答が LINE に受理された＝本物の受信）
+      try { saveInboundChatMessage_(ev, __eventTrust.verified || __replySent); } catch (e) { /* 関数内で記録済み */ }
       try { traceEnd_(failure); } catch (e) { __trace = null; }
       __eventTrust = { verified: false };
     }

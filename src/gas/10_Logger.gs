@@ -508,3 +508,27 @@ function writeOpLog_(rows) {
   }
 }
 
+
+/* ---------- 有人対応状態 API の監査 ---------- */
+
+/** 切替の結果 → LINE操作ログの処理結果・原因コード */
+var OPERATOR_AUDIT_RESULT = {
+  changed: ['変更', ''], unchanged: ['変更なし（同じ状態）', ''], conflict: ['競合（変更せず）', 'STATE_CONFLICT'],
+  state_unavailable: ['失敗（状態を判定できず変更せず）', 'STATE_UNAVAILABLE']
+};
+
+/**
+ * 有人対応状態の切替を記録する（LINE操作ログに1行＋実行ログ）。照会（get）は件数が多いため実行ログのみ（operator_api.get）。
+ * LINE ユーザーIDは平文で残さず、照合用ハッシュ（hashForLog_）にする。共有シークレット・署名・メッセージ本文は記録しない。
+ * @param {{requestId:string, userId:string, actor:string, from:string, to:string, result:string, inquiryId?:string, ms:number}} o
+ */
+function auditOperatorStateChange_(o) {
+  var m = OPERATOR_AUDIT_RESULT[o.result] || [o.result, ''];
+  var op = '有人対応状態の切替 ' + o.from + '→' + o.to + '（顧客 h:' + hashForLog_(o.userId) + '／担当 ' + o.actor +
+    (o.inquiryId ? '／受付ID ' + o.inquiryId : '') + '）';
+  try {
+    console.info(JSON.stringify({ level: 'INFO', event: 'operator_api.set', result: o.result, from: o.from, to: o.to,
+      user: hashForLog_(o.userId), actor: o.actor, requestId: o.requestId }));
+  } catch (e) { /* noop */ }
+  writeOpLog_([[nowString_(), o.requestId, 'operator_state', op.substring(0, 120), m[0], m[1], o.ms]]);
+}

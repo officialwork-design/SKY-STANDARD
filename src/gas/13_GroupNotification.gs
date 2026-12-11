@@ -186,15 +186,26 @@ function hasStaffLiveIdentifier_(p) {
     p.routingPolicyVersion === GROUP_STAFF_LIVE_POLICY || p.recipientKey === GROUP_STAFF_LIVE_RECIPIENT);
 }
 
-/** 発生時刻を含む、有効なスタッフ通知窓の UTC 期限。 */
-function staffLiveNotificationDeadline_(occurredAt) {
-  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON' || getProp_('GROUP_NOTIFICATION_TEST') === 'ON') return NaN;
+/** 有効なスタッフ通知窓（UTC ミリ秒）。無効なら null。 */
+function staffLiveNotificationWindow_() {
+  if (getProp_('GROUP_NOTIFICATION_LIVE') !== 'ON' || getProp_('GROUP_NOTIFICATION_TEST') === 'ON') return null;
   // 日時は空白も含めて保存値を検証する。
   var props = PropertiesService.getScriptProperties();
   var from = groupUtcTime_(props.getProperty('GROUP_NOTIFICATION_STAFF_LIVE_FROM'));
   var until = groupUtcTime_(props.getProperty('GROUP_NOTIFICATION_STAFF_LIVE_UNTIL'));
-  return from < until && from <= occurredAt && occurredAt <= until &&
-    until - from <= GROUP_STAFF_LIVE_MAX_WINDOW_MS ? until : NaN;
+  return from < until && until - from <= GROUP_STAFF_LIVE_MAX_WINDOW_MS ? { from: from, until: until } : null;
+}
+
+/** 時刻が有効なスタッフ通知窓の中か（FROM <= 時刻 <= UNTIL）。 */
+function staffLiveWindowContains_(time) {
+  var w = staffLiveNotificationWindow_();
+  return !!w && Number.isFinite(time) && w.from <= time && time <= w.until;
+}
+
+/** 発生時刻を含む、有効なスタッフ通知窓の UTC 期限。 */
+function staffLiveNotificationDeadline_(occurredAt) {
+  var w = staffLiveNotificationWindow_();
+  return w && w.from <= occurredAt && occurredAt <= w.until ? w.until : NaN;
 }
 
 /** BACK のワーカーは JSON の outcome を読み取り、同じ配信・試行行に反映する。 */
@@ -243,7 +254,8 @@ function handleGroupNotification_(req, receivedAt) {
         (p.type !== 'REQUEST_RECEIVED' && p.type !== 'REQUEST_APPROVED')) return staffNotPermitted;
     if (!Number.isFinite(occurredAt)) return staffNotPermitted;
     staffDeadline = staffLiveNotificationDeadline_(occurredAt);
-    if (!(receivedAt <= staffDeadline) || receivedAt - occurredAt >= GROUP_STAFF_LIVE_MAX_AGE_MS) return staffNotPermitted;
+    if (!(receivedAt <= staffDeadline) || !staffLiveWindowContains_(receivedAt) ||
+        receivedAt - occurredAt >= GROUP_STAFF_LIVE_MAX_AGE_MS) return staffNotPermitted;
     if (!validGroupNotification_(p, occurredAt) || occurredAt - receivedAt > APP.MAX_CLOCK_SKEW_MS) {
       return { outcome: 'FAILED', error: 'GROUP_EVENT_INVALID' };
     }
@@ -269,7 +281,8 @@ function handleGroupNotification_(req, receivedAt) {
     // 処理開始時の期限と、LINE の retry key 保持期間も超えない。
     var now = Date.now();
     var currentDeadline = staffLiveNotificationDeadline_(occurredAt);
-    return now <= Math.min(staffDeadline, currentDeadline) && now - occurredAt < GROUP_STAFF_LIVE_MAX_AGE_MS;
+    return now <= Math.min(staffDeadline, currentDeadline) && staffLiveWindowContains_(now) &&
+      now - occurredAt < GROUP_STAFF_LIVE_MAX_AGE_MS;
   };
 
   try {

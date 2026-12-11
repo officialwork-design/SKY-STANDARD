@@ -17,7 +17,7 @@ var APP = {
    * 「デプロイ済み Web アプリ」の版を比較して、反映漏れ（clasp push 後に新バージョンを
    * デプロイしていない等）を検出する。コードを変更したら更新する。
    */
-  BUILD: '2026-12-10.7',
+  BUILD: '2026-12-11.1-chat-group-notify',
   TIMEZONE: 'Asia/Tokyo',
   LINE_API_BASE: 'https://api.line.me',
   LINE_DATA_API_BASE: 'https://api-data.line.me',
@@ -128,7 +128,7 @@ var LEGACY_SETTING_MAP = {
 
 /** 秘密情報：スクリプトプロパティ（またはリレーの Secret Manager）のみ。シートの値は絶対に使わない */
 var SECRET_KEYS = ['LINE_CHANNEL_ACCESS_TOKEN', 'LINE_CHANNEL_SECRET', 'RELAY_SHARED_SECRET', 'RESERVATION_WEBHOOK_SECRET',
-  'RESERVATION_API_KEY'];
+  'RESERVATION_API_KEY', 'OPERATOR_API_SECRET', 'CHAT_API_SECRET'];
 
 /** ID管理シートのキャッシュ（実行間で共有。値変更時は invalidateIdCache_ で無効化） */
 var ID_CACHE_KEY = 'idcfg:v1';
@@ -149,6 +149,16 @@ var PROP_KEYS = {
   ALLOW_UNSIGNED_WEBHOOK: 'ALLOW_UNSIGNED_WEBHOOK',
   ADMIN_USERS: 'ADMIN_USERS',
   RESERVATION_API_ALLOWED_HOST: 'RESERVATION_API_ALLOWED_HOST',
+  /**
+   * 有人対応状態 API（kind: operator_state）の共有シークレット。SKY STANDARD 管理画面（Cloud Run）と同じ値。
+   * RELAY_SHARED_SECRET とは別の値にする（どちらかが漏れても、もう一方の機能は守られる）。未設定なら API は使えない。
+   */
+  OPERATOR_API_SECRET: 'OPERATOR_API_SECRET',
+  /**
+   * チャット API（kind: chat_api。会話一覧・履歴・管理者返信）の共有シークレット。SKY STANDARD 管理画面（Cloud Run）と同じ値。
+   * OPERATOR_API_SECRET・RELAY_SHARED_SECRET とは別の値にする（返信機能だけを個別に止められるように）。未設定なら API は使えない。
+   */
+  CHAT_API_SECRET: 'CHAT_API_SECRET',
   V2_RESERVATION_CONFIRM_ALLOWED_HOST: 'V2_RESERVATION_CONFIRM_ALLOWED_HOST',
   /** Webhook 受信方式: direct（既定・GAS単体・署名検証なし）/ relay（署名検証リレー経由） */
   WEBHOOK_MODE: 'WEBHOOK_MODE',
@@ -157,6 +167,21 @@ var PROP_KEYS = {
   /** 自動保存: 最終 Webhook 受信時刻・イベント数（診断用） */
   LAST_WEBHOOK_AT: 'LAST_WEBHOOK_AT',
   LAST_WEBHOOK_EVENTS: 'LAST_WEBHOOK_EVENTS'
+};
+
+/**
+ * 有人対応状態 API（01_Webhook.gs handleOperatorStateRequest_ / 12_Operator.gs）の制限値。
+ *   REQUEST_TTL_SEC … requestId を覚えておく時間（同じ requestId の再送には同じ結果を返す。時刻の許容幅より十分長い）
+ */
+var OPERATOR_API = {
+  VERSION: 1,
+  MAX_BODY_CHARS: 8192,
+  MAX_USER_IDS: 100,
+  REQUEST_TTL_SEC: 21600,
+  REQUEST_ID_PATTERN: /^[A-Za-z0-9_-]{8,64}$/,
+  /** 操作した管理者の識別子（管理画面の AdminUser.id など。メールアドレス等の個人情報は送らない） */
+  ACTOR_PATTERN: /^[A-Za-z0-9_.:-]{1,64}$/,
+  REASON_MAX_CHARS: 200
 };
 
 /** 既定の友だち追加メッセージ（通知テンプレート WELCOME が有効ならそちらを優先） */
@@ -197,7 +222,10 @@ var CAUSE = {
   NO_REPLY: 'NO_REPLY',
   REPLY_TOKEN_REUSED: 'REPLY_TOKEN_REUSED',
   NOTIFY_FAILED: 'NOTIFY_FAILED',
-  INTERNAL_ERROR: 'INTERNAL_ERROR'
+  INTERNAL_ERROR: 'INTERNAL_ERROR',
+  API_UNAUTHORIZED: 'API_UNAUTHORIZED',
+  /** メッセージログ（チャット）への保存に失敗（自動返信には影響しない） */
+  CHAT_LOG_FAILED: 'CHAT_LOG_FAILED'
 };
 
 /** 設定エラー（未設定時に安全停止させるための専用例外） */

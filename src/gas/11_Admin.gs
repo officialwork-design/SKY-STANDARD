@@ -137,6 +137,12 @@ var ADMIN_ACTIONS = {
   setupSheets: function () { return adminSetupSheets_(); },
   checkIds: function () { return adminCheckIds_(); },
   checkLine: function (p) { return adminCheckLine_(p); },
+  /* チャット連携：「メッセージログ」シートを作成（既存シートは変更しない。作成するまで受信メッセージは保存しない） */
+  chatSetup: function () {
+    var r = setupChatSheet_();
+    return { ok: true, title: 'メッセージログ', message: r.created ? '「メッセージログ」シートを作成しました。以降の受信メッセージを保存します。' :
+      '「メッセージログ」シートは作成済みです。' + (r.addedColumns.length ? '不足列を追加しました: ' + r.addedColumns.join('、') : '変更はありません。') };
+  },
   /* LINE 管理 */
   richMenuDeploy: function () {
     var r = deployRichMenu_();
