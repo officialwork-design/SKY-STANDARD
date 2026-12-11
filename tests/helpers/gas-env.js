@@ -46,7 +46,7 @@ function seedSheets() {
       ['CHARTER_URL', '', 'URL', 'シート', ''], ['ADMIN_NOTIFY_TARGET', '', 'ID', 'シート', ''], ['RICHMENU_IMAGE_FILE_ID', '', 'ID', '', ''],
       ['RESERVATION_API_BASE_URL', '', 'URL', '', ''],
       ['LINE_CHANNEL_ACCESS_TOKEN', '', '秘密情報', 'GASスクリプトプロパティのみ', 'このシートに入力しない'],
-      ['LINE_CHANNEL_SECRET', '', '秘密情報', '', ''], ['RELAY_SHARED_SECRET', '', '秘密情報', '', ''],
+      ['LINE_CHANNEL_SECRET', '', '秘密情報', '', ''], ['RELAY_SHARED_SECRET', '', '秘密情報', '', ''], ['OPERATOR_API_SECRET', '', '秘密情報', '', ''], ['CHAT_API_SECRET', '', '秘密情報', '', ''],
       ['RESERVATION_WEBHOOK_SECRET', '', '秘密情報', '', ''], ['RESERVATION_API_KEY', '', '秘密情報', '', '']],
     '実装タスク': [['優先度', '機能', '実装内容', '担当システム', '状態', '備考'], ['高', '予約サイト遷移', 'リッチメニューURI設定', 'LINE', '未着手', 'URL確定後']]
   };
